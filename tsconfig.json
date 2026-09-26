@@ -1,0 +1,11 @@
+{
+  "files": [],
+  "references": [
+    { "path": "packages/core" },
+    { "path": "packages/extractor" },
+    { "path": "packages/overlay" },
+    { "path": "packages/bundle" },
+    { "path": "packages/engine" },
+    { "path": "packages/sim" }
+  ]
+}

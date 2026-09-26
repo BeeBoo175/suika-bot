@@ -1,0 +1,27 @@
+{
+  "name": "suika-bot",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "typecheck": "tsc --build",
+    "lint": "eslint packages eslint.config.mjs",
+    "format": "prettier --write \"packages/**/*.{ts,js,mjs}\" eslint.config.mjs",
+    "format:check": "prettier --check \"packages/**/*.{ts,js,mjs}\" eslint.config.mjs",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm run lint && npm run format:check && npm run test",
+    "build": "npm run build -w @suika/bundle",
+    "dev": "npm run dev -w @suika/bundle"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.13.0",
+    "eslint": "^9.13.0",
+    "prettier": "^3.3.3",
+    "typescript": "^5.6.0",
+    "typescript-eslint": "^8.11.0",
+    "vitest": "^2.1.0"
+  }
+}
