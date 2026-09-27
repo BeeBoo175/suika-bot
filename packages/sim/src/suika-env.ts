@@ -1,0 +1,141 @@
+import { FruitType, sampleDropColumns } from "@suika/core";
+import { atRest, RealGame } from "@suika/engine";
+import { BAG_TYPES, FruitQueue } from "./fruit-queue";
+
+/** Fruit slots in an observation; boards past this many fruit are long dead in practice. */
+export const MAX_FRUITS = 64;
+/** Values per fruit slot: type (0 marks an empty slot), x, y in world units. */
+export const FRUIT_FIELDS = 3;
+/** Fruit slots, then the held and next fruit, then what is left of the current bag. */
+export const OBSERVATION_SIZE = MAX_FRUITS * FRUIT_FIELDS + 2 + BAG_TYPES;
+
+/** The live overlay's quiet test: no fruit faster than these limits for `CALM_QUIET_STEPS` steps. */
+const CALM_LINEAR_LIMIT = 0.02;
+const CALM_ANGULAR_LIMIT = 4;
+const CALM_QUIET_STEPS = 30;
+const CALM_MAX_STEPS = 600;
+
+/** A board to start from: fruit at rest at these positions. */
+export type StartBoard = readonly { readonly type: number; readonly x: number; readonly y: number }[];
+
+/** What one drop did; the learner turns it into a reward. */
+export interface StepResult {
+  readonly scoreGain: number;
+  readonly died: boolean;
+  /** Drops played since the last reset. */
+  readonly drops: number;
+  /** Fruit on the board after the drop; above `MAX_FRUITS` the observation drops the excess. */
+  readonly fruitCount: number;
+}
+
+/**
+ * Steps the game until the pile has gone quiet, as the live overlay waits before each drop, so
+ * training sees the same settled boards the overlay will.
+ */
+export function stepUntilCalm(game: RealGame): number {
+  let quiet = 0;
+  let steps = 0;
+  for (; steps < CALM_MAX_STEPS && quiet < CALM_QUIET_STEPS && !game.isDead; steps++) {
+    game.step();
+    quiet = game.isCalm(CALM_LINEAR_LIMIT, CALM_ANGULAR_LIMIT) ? quiet + 1 : 0;
+  }
+  return steps;
+}
+
+/**
+ * One game for training: a drop is a column index into evenly spaced columns across the held
+ * fruit's legal range, and each drop runs the exact engine until the pile is calm.
+ */
+export class SuikaEnv {
+  private game: RealGame | null = null;
+  private queue: FruitQueue | null = null;
+  private held = FruitType.Cherry;
+  private next = FruitType.Cherry;
+  private drops = 0;
+
+  constructor(readonly columns: number) {
+    if (!Number.isInteger(columns) || columns < 2) {
+      throw new Error(`SuikaEnv needs at least two whole columns, not ${columns}`);
+    }
+  }
+
+  /** Starts a new game with this seed's fruit, from an empty container or from `start`. */
+  reset(seed: number, start: StartBoard | null = null): number[] {
+    this.game?.dispose();
+    this.game = new RealGame(start ? atRest(start) : []);
+    if (start) {
+      stepUntilCalm(this.game);
+    }
+    this.queue = new FruitQueue(seed);
+    this.held = this.queue.next();
+    this.next = this.queue.next();
+    this.drops = 0;
+    return this.observation();
+  }
+
+  /** True once the game has ended (or before the first reset); `step` then needs a reset first. */
+  get isOver(): boolean {
+    return this.game === null || this.game.isDead;
+  }
+
+  /** Throws unless `column` is a whole column index this environment offers. */
+  checkColumn(column: number): void {
+    if (!Number.isInteger(column) || column < 0 || column >= this.columns) {
+      throw new Error(`column must be a whole number from 0 to ${this.columns - 1}, not ${column}`);
+    }
+  }
+
+  /** Drops the held fruit at `column` and plays the physics until the pile is calm. */
+  step(column: number): StepResult {
+    const game = this.requireGame();
+    this.checkColumn(column);
+    if (game.isDead) {
+      throw new Error("the game is over; reset before stepping again");
+    }
+    const before = game.score;
+    game.drop(this.held, sampleDropColumns(this.held, this.columns)[column]!);
+    stepUntilCalm(game);
+    this.drops++;
+    this.held = this.next;
+    this.next = this.queue!.next();
+    return {
+      scoreGain: game.score - before,
+      died: game.isDead,
+      drops: this.drops,
+      fruitCount: game.snapshot().length,
+    };
+  }
+
+  /** Fruit slots sorted bottom first, then held, next and the current bag's remaining counts. */
+  observation(): number[] {
+    const fruits = this.requireGame()
+      .snapshot()
+      .sort((first, second) => second.y - first.y)
+      .slice(0, MAX_FRUITS);
+    const values = new Array<number>(OBSERVATION_SIZE).fill(0);
+    fruits.forEach((fruit, slot) => {
+      values[slot * FRUIT_FIELDS] = fruit.type;
+      values[slot * FRUIT_FIELDS + 1] = fruit.x;
+      values[slot * FRUIT_FIELDS + 2] = fruit.y;
+    });
+    const tail = MAX_FRUITS * FRUIT_FIELDS;
+    values[tail] = this.held;
+    values[tail + 1] = this.next;
+    this.queue!.remaining().forEach((count, index) => {
+      values[tail + 2 + index] = count;
+    });
+    return values;
+  }
+
+  dispose(): void {
+    this.game?.dispose();
+    this.game = null;
+  }
+
+  private requireGame(): RealGame {
+    if (!this.game) {
+      throw new Error("reset the environment before using it");
+    }
+    return this.game;
+  }
+}
