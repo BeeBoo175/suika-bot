@@ -1,4 +1,4 @@
-import { FruitType, sampleDropColumns } from "@suika/core";
+import { FruitType, getDropRange, sampleDropColumns } from "@suika/core";
 import { atRest, RealGame } from "@suika/engine";
 import { BAG_TYPES, FruitQueue } from "./fruit-queue";
 
@@ -26,6 +26,45 @@ export interface StepResult {
   readonly drops: number;
   /** Fruit on the board after the drop; above `MAX_FRUITS` the observation drops the excess. */
   readonly fruitCount: number;
+}
+
+/**
+ * The one observation layout, for practice games and recorded expert games alike: fruit slots
+ * sorted bottom first, then the held and next fruit, then how many of each small fruit (cherry
+ * first) the current bag still holds after the next fruit was dealt.
+ */
+export function encodeObservation(
+  fruits: readonly { readonly type: number; readonly x: number; readonly y: number }[],
+  held: number,
+  next: number,
+  bagRemaining: readonly number[],
+): number[] {
+  if (bagRemaining.length !== BAG_TYPES) {
+    throw new Error(`bag counts need ${BAG_TYPES} entries, not ${bagRemaining.length}`);
+  }
+  const values = new Array<number>(OBSERVATION_SIZE).fill(0);
+  [...fruits]
+    .sort((first, second) => second.y - first.y)
+    .slice(0, MAX_FRUITS)
+    .forEach((fruit, slot) => {
+      values[slot * FRUIT_FIELDS] = fruit.type;
+      values[slot * FRUIT_FIELDS + 1] = fruit.x;
+      values[slot * FRUIT_FIELDS + 2] = fruit.y;
+    });
+  const tail = MAX_FRUITS * FRUIT_FIELDS;
+  values[tail] = held;
+  values[tail + 1] = next;
+  bagRemaining.forEach((count, index) => {
+    values[tail + 2 + index] = count;
+  });
+  return values;
+}
+
+/** The column of `columns` evenly spaced ones across the held fruit's range nearest to `x`. */
+export function nearestColumn(type: number, x: number, columns: number): number {
+  const [minX, maxX] = getDropRange(type as FruitType);
+  const index = Math.round(((x - minX) / (maxX - minX)) * (columns - 1));
+  return Math.min(Math.max(index, 0), columns - 1);
 }
 
 /**
@@ -106,25 +145,9 @@ export class SuikaEnv {
     };
   }
 
-  /** Fruit slots sorted bottom first, then held, next and the current bag's remaining counts. */
+  /** The current board, held and next fruit and bag, encoded by `encodeObservation`. */
   observation(): number[] {
-    const fruits = this.requireGame()
-      .snapshot()
-      .sort((first, second) => second.y - first.y)
-      .slice(0, MAX_FRUITS);
-    const values = new Array<number>(OBSERVATION_SIZE).fill(0);
-    fruits.forEach((fruit, slot) => {
-      values[slot * FRUIT_FIELDS] = fruit.type;
-      values[slot * FRUIT_FIELDS + 1] = fruit.x;
-      values[slot * FRUIT_FIELDS + 2] = fruit.y;
-    });
-    const tail = MAX_FRUITS * FRUIT_FIELDS;
-    values[tail] = this.held;
-    values[tail + 1] = this.next;
-    this.queue!.remaining().forEach((count, index) => {
-      values[tail + 2 + index] = count;
-    });
-    return values;
+    return encodeObservation(this.requireGame().snapshot(), this.held, this.next, this.queue!.remaining());
   }
 
   dispose(): void {
