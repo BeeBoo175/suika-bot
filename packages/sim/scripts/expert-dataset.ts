@@ -4,7 +4,8 @@ import { LEFT_WALL_INNER_X, RIGHT_WALL_INNER_X } from "@suika/core";
 import { expertExamples } from "../src/expert-examples";
 import { loadEngine } from "../src/load-engine";
 import { decodeReplay } from "../src/replay-format";
-import { OBSERVATION_SIZE } from "../src/suika-env";
+import { BAG_TYPES } from "../src/fruit-queue";
+import { FRUIT_FIELDS, MAX_FRUITS, OBSERVATION_SIZE } from "../src/suika-env";
 
 /**
  * Writes one shard of the expert dataset: every recorded board in the given replay files turned
@@ -56,8 +57,13 @@ writeFileSync(
   JSON.stringify(
     {
       examples: chosen.length,
-      observationSize: OBSERVATION_SIZE,
-      columns,
+      layout: {
+        observationSize: OBSERVATION_SIZE,
+        maxFruits: MAX_FRUITS,
+        fruitFields: FRUIT_FIELDS,
+        bagTypes: BAG_TYPES,
+        columns,
+      },
       // Mirroring flips x about this line and column c to columns - 1 - c (the drop range is symmetric).
       mirrorAxisX: (LEFT_WALL_INNER_X + RIGHT_WALL_INNER_X) / 2,
       games,

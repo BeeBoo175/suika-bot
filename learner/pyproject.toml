@@ -5,6 +5,7 @@ description = "Learns to play suika.world on bulk games from the exact engine's 
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=2.0",
+    "torch>=2.6",
 ]
 
 [dependency-groups]
@@ -15,6 +16,18 @@ dev = [
 
 [project.scripts]
 suika-throughput = "suika_learner.throughput:main"
+suika-expert-data = "suika_learner.expert_data:main"
+suika-imitate = "suika_learner.imitation:main"
+suika-play-check = "suika_learner.play_check:main"
+
+# CUDA 12.8 builds of PyTorch; uv picks them for torch only.
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
 
 [build-system]
 requires = ["hatchling"]

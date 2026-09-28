@@ -1,0 +1,79 @@
+import numpy as np
+import pytest
+import torch
+
+from suika_learner.env_pool import EnvPool
+from suika_learner.expert_data import ExpertData, ObservationLayout, mirrored
+from suika_learner.imitation import split_games
+from suika_learner.log import Log
+from suika_learner.model import PolicyValueNet, load_network, save_network
+from suika_learner.play_check import paired_interval, play, random_policy
+
+LAYOUT = ObservationLayout(
+    observation_size=199, max_fruits=64, fruit_fields=3, bag_types=5, columns=8
+)
+AXIS = 0.1479
+
+
+def observation(fruits: list[tuple[int, float, float]], held: int = 1, next_fruit: int = 2):
+    row = np.zeros(LAYOUT.observation_size, dtype=np.float32)
+    for slot, (kind, x, y) in enumerate(fruits):
+        row[slot * 3 : slot * 3 + 3] = (kind, x, y)
+    tail = LAYOUT.max_fruits * LAYOUT.fruit_fields
+    row[tail : tail + 2] = (held, next_fruit)
+    row[tail + 2 :] = 2
+    return row
+
+
+def test_network_scores_every_column_even_for_an_empty_container():
+    network = PolicyValueNet(LAYOUT)
+    rows = torch.from_numpy(np.stack([observation([]), observation([(3, 0.1, 0.39)])]))
+    logits, value = network(rows)
+    assert logits.shape == (2, LAYOUT.columns)
+    assert value.shape == (2,)
+    assert torch.isfinite(logits).all() and torch.isfinite(value).all()
+
+
+def test_saved_network_reloads_with_the_same_answers(tmp_path):
+    network = PolicyValueNet(LAYOUT).eval()
+    rows = torch.from_numpy(np.stack([observation([(5, 0.2, 0.36)])]))
+    path = tmp_path / "net.pt"
+    save_network(network, path)
+    reloaded = load_network(path, torch.device("cpu"))
+    torch.testing.assert_close(reloaded(rows)[0], network(rows)[0])
+
+
+def test_mirroring_flips_occupied_fruit_and_columns_only():
+    rows = np.stack([observation([(4, 0.05, 0.37)])])
+    flipped, columns = mirrored(rows, np.array([1]), LAYOUT, AXIS)
+    assert flipped[0, 1] == pytest.approx(2 * AXIS - 0.05)
+    assert flipped[0, 4] == 0  # an empty slot keeps x = 0
+    assert columns.tolist() == [LAYOUT.columns - 2]
+
+
+def test_held_out_examples_come_from_whole_games_only():
+    games = np.repeat(np.arange(20), 5)
+    data = ExpertData(
+        observations=np.zeros((100, LAYOUT.observation_size), dtype=np.float32),
+        columns=np.zeros(100, dtype=np.int64),
+        games=games,
+        drops=np.tile(np.arange(5), 20),
+        layout=LAYOUT,
+        mirror_axis_x=AXIS,
+        game_names=[str(game) for game in range(20)],
+    )
+    train, held = split_games(data, seed=1)
+    assert set(games[train]).isdisjoint(set(games[held]))
+    assert len(set(games[held])) == 4
+
+
+def test_paired_interval_brackets_a_clear_difference():
+    low, high = paired_interval(np.full(50, 7.0) + np.random.default_rng(0).normal(0, 1, 50))
+    assert 6 < low < 7 < high < 8
+
+
+def test_play_records_one_game_per_seed_on_real_workers():
+    with EnvPool(workers=1, games_per_worker=3, columns=8, log=Log()) as pool:
+        records = play(pool, random_policy(8, 0), [1, 2, 3, 4, 5], max_drops=15, log=Log())
+    assert [record.seed for record in records] == [1, 2, 3, 4, 5]
+    assert all(0 < record.drops <= 15 for record in records)
