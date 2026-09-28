@@ -12,9 +12,10 @@
     "format": "prettier --write \"packages/**/*.{ts,js,mjs}\" eslint.config.mjs",
     "format:check": "prettier --check \"packages/**/*.{ts,js,mjs}\" eslint.config.mjs",
     "test": "vitest run",
-    "check": "npm run typecheck && npm run lint && npm run format:check && npm run test",
+    "check": "npm run typecheck && npm run lint && npm run format:check && npm run test && npm run check:learner",
     "build": "npm run build -w @suika/bundle",
-    "dev": "npm run dev -w @suika/bundle"
+    "dev": "npm run dev -w @suika/bundle",
+    "check:learner": "cd learner && uv run ruff check src tests && uv run ruff format --check src tests && uv run pytest -q"
   },
   "devDependencies": {
     "@eslint/js": "^9.13.0",
