@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import os
 import time
+import traceback
 from dataclasses import asdict
 from pathlib import Path
 
@@ -106,6 +107,19 @@ class Run:
 
 
 def main() -> None:
+    args = _arguments()
+    run_dir = REPO_ROOT / ".cache" / "runs" / args.run
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log = Log(run_dir / LOG_FILE)
+    try:
+        _practice(args, run_dir, log)
+    except BaseException:
+        # Written to the run's own log, so a crash on a remote machine leaves its reason behind.
+        log.error(SOURCE, "stopped by an error:\n" + traceback.format_exc())
+        raise
+
+
+def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--run", required=True, help="run name; files go to .cache/runs/<run>")
     parser.add_argument("--init", type=Path, default=default_model(), help="starting network")
@@ -122,11 +136,10 @@ def main() -> None:
     parser.add_argument("--eval-max-drops", type=int, default=600)
     parser.add_argument("--patience", type=int, default=8)
     parser.add_argument("--seed", type=int, default=0)
-    args = parser.parse_args()
+    return parser.parse_args()
 
-    run_dir = REPO_ROOT / ".cache" / "runs" / args.run
-    run_dir.mkdir(parents=True, exist_ok=True)
-    log = Log(run_dir / LOG_FILE)
+
+def _practice(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
     torch.manual_seed(args.seed)
     device = pick_device()
     anchor = load_network(args.init, device)
@@ -168,8 +181,8 @@ def main() -> None:
                 f"games ended, median {np.median(lengths):.0f} drops; critic explains "
                 f"{stats['explainedVariance']:.2f}; entropy {stats['entropy']:.2f}; expert pull "
                 f"{stats['anchorWeight']:.2f} (gap {stats['anchor']:.3f}); clipped "
-                f"{stats['clipped']:.2f}; value loss {stats['value']:.4f}"
-                + ("" if stats["learnsPolicy"] else "; critic warm-up"),
+                f"{stats['clipped']:.2f}; value loss {stats['value']:.4f}; lost starts replaced "
+                f"{pool.replaced_starts}" + ("" if stats["learnsPolicy"] else "; critic warm-up"),
             )
             if run.round % args.eval_every == 0:
                 records = play(

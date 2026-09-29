@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +23,9 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 VITE_NODE = Path("node_modules/vite-node/vite-node.mjs")
 SERVER_SCRIPT = Path("packages/sim/scripts/env-server.ts")
 CLOSE_TIMEOUT_SECONDS = 10
+# A start board lost as soon as it settles is replaced this many times, then the container starts
+# empty (an empty container can never be lost).
+START_RETRIES = 3
 
 
 class EnvWorkerError(RuntimeError):
@@ -151,16 +155,46 @@ class EnvPool:
         self.layout = self._workers[0].layout
         self.games_per_worker = games_per_worker
         self.size = workers * games_per_worker
+        self.replaced_starts = 0
 
     def reset(
-        self, games: list[int], seeds: list[int], starts: list[dict | None] | None = None
+        self,
+        games: list[int],
+        seeds: list[int],
+        starts: list[dict | None] | None = None,
+        replace_start: Callable[[], dict | None] | None = None,
     ) -> np.ndarray:
-        """Restarts the listed games (indices across all workers); returns their observations."""
+        """Restarts the listed games (indices across all workers); returns their observations.
+
+        A start board can already be lost once it settles; such games are reset again with
+        `replace_start()` (or an empty container without one, and after `START_RETRIES` tries), so
+        every returned game can step. `replaced_starts` counts these replacements."""
         starts = starts if starts is not None else [None] * len(games)
         if not len(games) == len(seeds) == len(starts):
             raise ValueError(
                 f"{len(games)} games, {len(seeds)} seeds and {len(starts)} starts differ"
             )
+        observations, over = self._reset_once(games, seeds, starts)
+        attempt = 0
+        while over.any():
+            if attempt > START_RETRIES:
+                lost_games = [games[i] for i in np.flatnonzero(over)]
+                raise EnvWorkerError(f"games {lost_games} stay lost even from an empty container")
+            lost = np.flatnonzero(over).tolist()
+            self.replaced_starts += len(lost)
+            use_replacement = replace_start is not None and attempt < START_RETRIES
+            retry = [replace_start() if use_replacement else None for _ in lost]
+            again, still_over = self._reset_once(
+                [games[i] for i in lost], [seeds[i] for i in lost], retry
+            )
+            observations[lost] = again
+            over[lost] = still_over
+            attempt += 1
+        return observations
+
+    def _reset_once(
+        self, games: list[int], seeds: list[int], starts: list[dict | None]
+    ) -> tuple[np.ndarray, np.ndarray]:
         by_worker: dict[int, list[int]] = {}
         for position, game in enumerate(games):
             if not 0 <= game < self.size:
@@ -177,9 +211,11 @@ class EnvPool:
             )
         answers = _answers([self._workers[worker] for worker in by_worker])
         observations = np.zeros((len(games), self.layout.observation_size), dtype=np.float32)
+        over = np.zeros(len(games), dtype=bool)
         for positions, answer in zip(by_worker.values(), answers, strict=True):
             observations[positions] = np.asarray(answer["observations"], dtype=np.float32)
-        return observations
+            over[positions] = answer["over"]
+        return observations, over
 
     def step(self, columns: np.ndarray) -> StepBatch:
         """Drops every game's held fruit at its column; every game must be running."""

@@ -78,9 +78,12 @@ class Collector:
         """Starts every game afresh, after an evaluation used the workers for other games."""
         games = list(range(self.pool.size))
         self.observations = self.pool.reset(
-            games, self._seeds(len(games)), self.starts.sample(len(games))
+            games, self._seeds(len(games)), self.starts.sample(len(games)), self._replacement
         )
         self.scores = np.zeros(self.pool.size)
+
+    def _replacement(self) -> dict | None:
+        return self.starts.sample(1)[0]
 
     def _seeds(self, count: int) -> list[int]:
         seeds = list(range(self.next_seed, self.next_seed + count))
@@ -141,7 +144,7 @@ class Collector:
             self.episodes.capped += int(capped[game])
             self.scores[game] = 0
         self.observations[games] = self.pool.reset(
-            games, self._seeds(len(games)), self.starts.sample(len(games))
+            games, self._seeds(len(games)), self.starts.sample(len(games)), self._replacement
         )
 
 

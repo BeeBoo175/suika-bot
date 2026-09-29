@@ -9,7 +9,8 @@ import { FRUIT_FIELDS, MAX_FRUITS, OBSERVATION_SIZE, StartBoard, StepResult, Sui
  * the observation layout.
  *
  * reset: {"op":"reset","envs":[0,2],"seeds":[11,12],"starts":[null,{"replay":"x.bin","drop":300}]}
- *   -> {"observations":[[...],[...]]}  (one per listed game)
+ *   -> {"observations":[[...],[...]],"over":[false,true]}  (one per listed game; a start board
+ *      can already be lost once it settles, and such a game must be reset again before it steps)
  * step:  {"op":"step","actions":[3,17,...]}  (one column per game, every game)
  *   -> {"observations":[[...],...],"results":[{"scoreGain":..,"died":..,"drops":..,"fruitCount":..},...]}
  * Any failure answers {"error":"..."} and leaves the games as they were before the request.
@@ -31,7 +32,7 @@ export interface StepRequest {
 export type EnvRequest = ResetRequest | StepRequest;
 
 export type EnvResponse =
-  | { readonly observations: number[][] }
+  | { readonly observations: number[][]; readonly over: boolean[] }
   | { readonly observations: number[][]; readonly results: StepResult[] }
   | { readonly error: string };
 
@@ -99,7 +100,8 @@ export class EnvServer {
     }
     const boards = starts.map((start) => this.startBoard(start));
     const games = request.envs.map((index) => this.env(index));
-    return { observations: games.map((env, i) => env.reset(request.seeds[i]!, boards[i]!)) };
+    const observations = games.map((env, i) => env.reset(request.seeds[i]!, boards[i]!));
+    return { observations, over: games.map((env) => env.isOver) };
   }
 
   private step(request: StepRequest): EnvResponse {

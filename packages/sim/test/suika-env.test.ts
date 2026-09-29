@@ -108,6 +108,16 @@ describe("worker protocol", () => {
     server.dispose();
   });
 
+  it("reports games whose start board is already lost once it settles", () => {
+    const server = new EnvServer(2, COLUMNS);
+    const lost = [{ type: FruitType.Watermelon, x: 0.15, y: 0 }];
+    const reset = server.handle(
+      JSON.stringify({ op: "reset", envs: [0, 1], seeds: [1, 2], starts: [{ board: lost }, null] }),
+    );
+    expect("over" in reset && reset.over).toEqual([true, false]);
+    server.dispose();
+  });
+
   it("starts a game from a recorded game's board after a number of drops", () => {
     const server = new EnvServer(1, COLUMNS);
     const reset = server.handle(

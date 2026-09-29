@@ -65,3 +65,11 @@ def test_throughput_check_restarts_finished_games_and_reports_a_rate(pool):
     assert result.drops > 0
     assert result.drops_per_hour > 0
     assert "drops/h" in summary(result)
+
+
+def test_a_start_board_lost_on_settling_is_replaced_so_every_game_can_step(pool):
+    lost = {"board": [{"type": 11, "x": 0.15, "y": 0.0}]}
+    before = pool.replaced_starts
+    pool.reset([0, 1, 2, 3], [1, 2, 3, 4], [lost, None, lost, None], replace_start=lambda: lost)
+    assert pool.replaced_starts > before
+    assert pool.step(np.zeros(4, dtype=np.int64)).drops.tolist() == [1, 1, 1, 1]
