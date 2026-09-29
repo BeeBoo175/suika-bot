@@ -89,12 +89,16 @@ class _Worker:
         )
         self._relay = threading.Thread(target=self._relay_errors, args=(log,), daemon=True)
         self._relay.start()
+        self.layout: Layout | None = None
+
+    def wait_ready(self) -> Layout:
         ready = self.receive()
         if "error" in ready:
             raise EnvWorkerError(f"{self.name}: {ready['error']}")
         if "ready" not in ready:
             raise EnvWorkerError(f"{self.name} did not announce itself: {ready}")
         self.layout = _layout(ready["ready"])
+        return self.layout
 
     def _relay_errors(self, log: Log) -> None:
         for line in self.process.stderr:
@@ -158,10 +162,13 @@ class EnvPool:
         try:
             for index in range(workers):
                 self._workers.append(_Worker(index, games_per_worker, columns, log, node, root))
+            for worker in self._workers:
+                worker.wait_ready()
         except Exception:
             self.close()
             raise
         self.layout = self._workers[0].layout
+        self.worker_count = workers
         self.games_per_worker = games_per_worker
         self.size = workers * games_per_worker
         self.replaced_starts = 0
@@ -226,18 +233,22 @@ class EnvPool:
             over[positions] = answer["over"]
         return observations, over
 
-    def step(self, columns: np.ndarray) -> StepBatch:
-        """Drops every game's held fruit at its column; every game must be running."""
+    def step_start(self, worker_slice: slice, columns: np.ndarray) -> None:
+        """Dispatches a drop step to a subset of workers without blocking for answers."""
+        subset = self._workers[worker_slice]
+        expected = len(subset) * self.games_per_worker
         columns = np.asarray(columns, dtype=np.int64)
-        if columns.shape != (self.size,):
-            raise ValueError(f"need one column per game ({self.size}), got shape {columns.shape}")
-        # Checked here so a bad column reaches no worker and every game stays in step.
+        if columns.shape != (expected,):
+            raise ValueError(f"need one column per game ({expected}), got shape {columns.shape}")
         if columns.min() < 0 or columns.max() >= self.layout.columns:
             raise ValueError(f"columns must lie in 0..{self.layout.columns - 1}")
-        per_worker = columns.reshape(len(self._workers), self.games_per_worker)
-        for worker, actions in zip(self._workers, per_worker, strict=True):
+        per_worker = columns.reshape(len(subset), self.games_per_worker)
+        for worker, actions in zip(subset, per_worker, strict=True):
             worker.send({"op": "step", "actions": actions.tolist()})
-        answers = _answers(self._workers)
+
+    def step_finish(self, worker_slice: slice) -> StepBatch:
+        """Collects the answers for a worker subset previously started with `step_start`."""
+        answers = _answers(self._workers[worker_slice])
         results = [result for answer in answers for result in answer["results"]]
         return StepBatch(
             observations=np.asarray(
@@ -248,6 +259,12 @@ class EnvPool:
             drops=np.asarray([r["drops"] for r in results], dtype=np.int64),
             fruit_count=np.asarray([r["fruitCount"] for r in results], dtype=np.int64),
         )
+
+    def step(self, columns: np.ndarray) -> StepBatch:
+        """Drops every game's held fruit at its column; every game must be running."""
+        all_workers = slice(None)
+        self.step_start(all_workers, columns)
+        return self.step_finish(all_workers)
 
     def close(self) -> None:
         for worker in self._workers:

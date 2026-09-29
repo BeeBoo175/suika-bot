@@ -93,7 +93,8 @@ s3_upload() {
     if [[ ! -d $local_dir ]]; then
         return 0
     fi
-    aws s3 sync "$local_dir" "$S3_URI/$remote" --only-show-errors --no-progress --exclude '*.tmp' \
+    aws s3 sync "$local_dir" "$S3_URI/$remote" --only-show-errors --no-progress \
+        --exclude '*.tmp' --exclude '*.tmp.js' \
         || log WARN "could not upload $local_dir to $S3_URI/$remote; the next sync retries"
 }
 

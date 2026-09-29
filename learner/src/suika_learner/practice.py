@@ -14,7 +14,6 @@ Usage: cd learner; uv run suika-practice --run local-check --minutes 25
 from __future__ import annotations
 
 import argparse
-import os
 import signal
 import time
 import traceback
@@ -26,6 +25,7 @@ import torch
 
 from suika_learner.env_pool import REPO_ROOT, EnvPool
 from suika_learner.expert_data import DEFAULT_COLUMNS, ExpertData, default_dataset, load
+from suika_learner.hardware import configure_torch_runtime, plan_resources
 from suika_learner.imitation import default_model
 from suika_learner.log import Log
 from suika_learner.model import PolicyValueNet, load_network, pick_device, save_network
@@ -33,6 +33,7 @@ from suika_learner.play_check import GameRecord, greedy_policy, play
 from suika_learner.ppo import PpoConfig, update
 from suika_learner.rollout import Collector, RewardConfig, advantages
 from suika_learner.starts import StartSampler, fixed_late_starts
+from suika_learner.training_progress import summary as progress_summary
 
 SOURCE = "practice"
 CHECKPOINT_FILE = "checkpoint.pt"
@@ -42,7 +43,6 @@ EVAL_FIRST_SEED = 900_000
 EVAL_LATE_SEED = 11
 # A new evaluation best must beat the old one by this share, so noise does not reset the patience.
 MIN_IMPROVEMENT = 0.02
-SPARE_CORES = 2
 
 
 def evaluation_games(data: ExpertData, empty: int, late: int) -> tuple[list[int], dict[int, dict]]:
@@ -128,9 +128,19 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--resume", action="store_true", help="continue from the run's checkpoint")
     parser.add_argument("--minutes", type=float, default=60)
     parser.add_argument("--max-drops", type=int, default=50_000_000)
-    parser.add_argument("--workers", type=int, default=max((os.cpu_count() or 4) - SPARE_CORES, 1))
-    parser.add_argument("--games", type=int, default=6, help="games per worker")
-    parser.add_argument("--steps", type=int, default=32, help="drops per game per round")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="physics worker processes (auto-tuned to container CPU/RAM when omitted)",
+    )
+    parser.add_argument(
+        "--games",
+        type=int,
+        default=None,
+        help="games per worker (auto-tuned to GPU/CPU balance when omitted)",
+    )
+    parser.add_argument("--steps", type=int, default=64, help="drops per game per round")
     parser.add_argument("--late-share", type=float, default=0.75)
     parser.add_argument("--eval-every", type=int, default=10, help="rounds between evaluations")
     parser.add_argument("--eval-empty", type=int, default=24)
@@ -161,6 +171,12 @@ class StopRequest:
 
 def _practice(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
     torch.manual_seed(args.seed)
+    resources = plan_resources()
+    configure_torch_runtime(resources)
+    if args.workers is None:
+        args.workers = resources.workers
+    if args.games is None:
+        args.games = resources.games_per_worker
     device = pick_device()
     anchor = load_network(args.init, device)
     network = load_network(args.init, device)
@@ -170,7 +186,11 @@ def _practice(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
     if args.resume:
         run.load(run_dir / CHECKPOINT_FILE, device)
         log.info(SOURCE, f"resumed at round {run.round}, {run.drops} drops, best {run.best:.1f}")
-    log.info(SOURCE, f"settings {vars(args)}; ppo {asdict(ppo)}; reward {asdict(reward)}")
+    log.info(
+        SOURCE,
+        f"resources {asdict(resources)}; settings {vars(args)}; "
+        f"ppo {asdict(ppo)}; reward {asdict(reward)}",
+    )
 
     data = load(default_dataset(DEFAULT_COLUMNS))
     eval_seeds, eval_starts = evaluation_games(data, args.eval_empty, args.eval_late)
@@ -199,9 +219,17 @@ def _practice(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
             episodes = collector.episodes.take()
             lengths = np.array(episodes.drops or [0])
             rate = args.steps * pool.size / (time.monotonic() - round_started) * 3600
+            progress = progress_summary(
+                run.seconds,
+                args.minutes,
+                run.drops,
+                args.max_drops,
+                rate,
+            )
             log.info(
                 SOURCE,
-                f"round {run.round}: {run.drops:,} drops ({rate:,.0f}/h); {len(episodes.drops)} "
+                f"round {run.round}: {progress}; "
+                f"{len(episodes.drops)} "
                 f"games ended, median {np.median(lengths):.0f} drops; critic explains "
                 f"{stats['explainedVariance']:.2f}; entropy {stats['entropy']:.2f}; expert pull "
                 f"{stats['anchorWeight']:.2f} (gap {stats['anchor']:.3f}); clipped "

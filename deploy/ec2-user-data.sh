@@ -9,12 +9,13 @@ set -uo pipefail
 IMAGE="123456789012.dkr.ecr.us-east-1.amazonaws.com/suika-training:latest"
 REGION="us-east-1"
 S3_URI="s3://your-bucket/suika"
-RUN_NAME="ec2-run-1"
-PRACTICE_MINUTES=240
-HARD_LIMIT_MINUTES=270
+RUN_NAME="ec2-run-001"
+PRACTICE_MINUTES=360
+HARD_LIMIT_MINUTES=400
 SYNC_MINUTES=5
 CHECKPOINT_MINUTES=5
-PRACTICE_ARGS=""
+# Workers and games/worker auto-scale inside suika-practice to container CPUs, RAM, and GPU.
+PRACTICE_ARGS="--eval-every 20 --eval-empty 48 --eval-late 96 --patience 25"
 # -------------------------------------------------------------------------------------------
 
 readonly CONTAINER=suika-training
@@ -31,6 +32,20 @@ log() {
     printf '%s [instance] %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2"
 }
 
+retry() {
+    local attempts=$1 delay=$2
+    shift 2
+    local n=1
+    until "$@"; do
+        if ((n >= attempts)); then
+            return 1
+        fi
+        log WARN "attempt $n/$attempts failed; retrying in ${delay}s"
+        sleep "$delay"
+        n=$((n + 1))
+    done
+}
+
 finish() {
     log INFO "uploading this log and powering off"
     aws s3 cp "$LOG_FILE" "$S3_URI/runs/$RUN_NAME/instance.log" --region "$REGION" --only-show-errors \
@@ -43,7 +58,8 @@ trap finish EXIT
 shutdown -h "+$((HARD_LIMIT_MINUTES + BACKSTOP_MARGIN_MINUTES))"
 
 metadata_token() {
-    curl -sf -X PUT "$METADATA/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 300"
+    curl -sf --connect-timeout 2 --max-time 3 -X PUT "$METADATA/api/token" \
+        -H "X-aws-ec2-metadata-token-ttl-seconds: 300"
 }
 
 # A spot instance learns of its reclaim two minutes ahead through the instance metadata, not by a
@@ -52,7 +68,8 @@ watch_spot_notice() {
     local token
     while sleep 5; do
         token=$(metadata_token) || continue
-        if curl -sf -H "X-aws-ec2-metadata-token: $token" "$METADATA/meta-data/spot/instance-action" >/dev/null; then
+        if curl -sf --connect-timeout 2 --max-time 3 -H "X-aws-ec2-metadata-token: $token" \
+            "$METADATA/meta-data/spot/instance-action" >/dev/null; then
             log WARN "spot reclaim notice; stopping the container"
             docker stop -t "$STOP_TIMEOUT_SECONDS" "$CONTAINER" >/dev/null
             return
@@ -65,29 +82,47 @@ install_docker_if_missing() {
         return 0
     fi
     log INFO "installing docker"
-    dnf install -y docker
+    if command -v dnf >/dev/null; then
+        dnf install -y docker
+    elif command -v apt-get >/dev/null; then
+        apt-get update -y && apt-get install -y docker.io
+    else
+        log ERROR "no supported package manager (dnf/apt-get) found to install docker"
+        return 1
+    fi
 }
 
-log INFO "run $RUN_NAME on $(curl -sf -H "X-aws-ec2-metadata-token: $(metadata_token)" "$METADATA/meta-data/instance-type")"
+ecr_login() {
+    aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "${IMAGE%%/*}"
+}
+
+instance_type=$(curl -sf --connect-timeout 2 --max-time 3 \
+    -H "X-aws-ec2-metadata-token: $(metadata_token)" "$METADATA/meta-data/instance-type" || echo "unknown")
+log INFO "run $RUN_NAME on $instance_type"
 install_docker_if_missing || exit 1
 systemctl start docker || exit 1
 
 log INFO "pulling $IMAGE"
-aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "${IMAGE%%/*}" \
-    || exit 1
-docker pull "$IMAGE" || exit 1
+retry 5 5 ecr_login || exit 1
+retry 5 5 docker pull "$IMAGE" || exit 1
 
 gpu_flags=()
 if command -v nvidia-smi >/dev/null && nvidia-smi >/dev/null 2>&1; then
-    log INFO "GPU found; passing it to the container"
-    gpu_flags=(--gpus all)
+    if docker info 2>/dev/null | grep -qi nvidia; then
+        log INFO "GPU and NVIDIA Docker runtime found; passing --gpus all"
+        gpu_flags=(--gpus all)
+    else
+        log WARN "GPU found via nvidia-smi, but NVIDIA Docker runtime is unavailable; running on CPU"
+    fi
 fi
 
 watch_spot_notice &
 watcher_pid=$!
 
 # Host networking lets the AWS CLI inside reach the instance role through the metadata service.
-docker run --name "$CONTAINER" --init --network host --stop-timeout "$STOP_TIMEOUT_SECONDS" "${gpu_flags[@]}" \
+# --shm-size=4g avoids Docker's 64MB /dev/shm default; --ulimit nofile supports 48+ Node workers.
+docker run --name "$CONTAINER" --init --network host --shm-size=4g --ulimit nofile=65536:65536 \
+    --stop-timeout "$STOP_TIMEOUT_SECONDS" "${gpu_flags[@]}" \
     -e AWS_REGION="$REGION" \
     -e AWS_DEFAULT_REGION="$REGION" \
     -e RUN_NAME="$RUN_NAME" \
