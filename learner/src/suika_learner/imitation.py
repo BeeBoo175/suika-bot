@@ -69,11 +69,16 @@ def train(
     device = pick_device()
     train_rows, held_rows = split_games(data, seed)
     train_observations, train_columns = data.observations[train_rows], data.columns[train_rows]
+    train_drops = data.drops[train_rows]
     flipped, flipped_columns = mirrored(
         train_observations, train_columns, data.layout, data.mirror_axis_x
     )
     train_x = torch.from_numpy(np.concatenate([train_observations, flipped])).to(device)
     train_y = torch.from_numpy(np.concatenate([train_columns, flipped_columns])).to(device)
+    raw_weights = np.where(np.concatenate([train_drops, train_drops]) >= 100, 1.5, 1.0).astype(
+        np.float32
+    )
+    train_w = torch.from_numpy(raw_weights).to(device)
     held_x = torch.from_numpy(data.observations[held_rows]).to(device)
     held_y = torch.from_numpy(data.columns[held_rows]).to(device)
     log.info(
@@ -83,6 +88,9 @@ def train(
     )
     network = PolicyValueNet(data.layout, NetworkConfig()).to(device)
     optimizer = torch.optim.AdamW(network.parameters(), lr=learning_rate, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(epochs, 1), eta_min=learning_rate * 0.1
+    )
     generator = torch.Generator(device=device).manual_seed(seed)
     report = {}
     for epoch in range(1, epochs + 1):
@@ -92,11 +100,14 @@ def train(
         for start in range(0, len(order), batch):
             index = order[start : start + batch]
             logits, _ = network(train_x[index])
-            loss = nn.functional.cross_entropy(logits, train_y[index])
+            per_example = nn.functional.cross_entropy(logits, train_y[index], reduction="none")
+            weights = train_w[index]
+            loss = (per_example * weights).sum() / weights.sum().clamp(min=1e-5)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
             loss_sum += loss.item() * len(index)
+        scheduler.step()
         report = evaluate(network, held_x, held_y, batch)
         report["trainLoss"] = loss_sum / len(order)
         log.info(

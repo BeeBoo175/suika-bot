@@ -43,6 +43,17 @@ def test_saved_network_reloads_with_the_same_answers(tmp_path):
     torch.testing.assert_close(reloaded(rows)[0], network(rows)[0])
 
 
+def test_column_aligned_head_distinguishes_fruit_positions_across_columns():
+    torch.manual_seed(0)
+    network = PolicyValueNet(LAYOUT).eval()
+    left_board = observation([(3, 0.05, 0.38)], held=3, next_fruit=2)
+    right_board = observation([(3, 0.24, 0.38)], held=3, next_fruit=2)
+    rows = torch.from_numpy(np.stack([left_board, right_board]))
+    logits, values = network(rows)
+    assert not torch.allclose(logits[0], logits[1])
+    assert torch.isfinite(logits).all() and torch.isfinite(values).all()
+
+
 def test_mirroring_flips_occupied_fruit_and_columns_only():
     rows = np.stack([observation([(4, 0.05, 0.37)])])
     flipped, columns = mirrored(rows, np.array([1]), LAYOUT, AXIS)

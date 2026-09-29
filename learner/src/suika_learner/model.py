@@ -1,9 +1,11 @@
-"""The player's network: one encoder over the board, a policy head and a value head.
+"""The player's network: one encoder over the board, an analytical raycast policy head and a critic.
 
-The encoder reads every fruit as a token (type and position) with a small transformer, joined by
-one always-present board token so an empty container still encodes; the held fruit, the next fruit
-and the bag's remaining counts join the pooled board. The policy head scores every column (the
-actor); the value head estimates how many more drops the game will last (the critic).
+The encoder reads every fruit as a token (type, physical radius, kill-line clearance and merge
+relations to the held/next fruit) with a transformer, joined by an always-present board token and
+both mean and max board pooling so a single fruit near the kill line is never washed out. The
+policy head performs an analytical circle-drop raycast at each drop column's exact physical release
+coordinate x_c: it computes the exact first-contact impact height y_hit(c), impact top-edge
+clearance to the kill line, impact roll slope sin(theta), and secondary roll-pocket merge targets.
 """
 
 from __future__ import annotations
@@ -20,6 +22,48 @@ from suika_learner.expert_data import ObservationLayout
 TYPE_SLOTS = 32
 # World units span about 0.3 across the container; this brings positions near unit range.
 POSITION_SCALE = 10.0
+
+# Container geometry from packages/core/src/constants.ts (world units, y points down).
+LEFT_WALL_INNER_X = 0.0179
+RIGHT_WALL_INNER_X = 0.2779
+FLOOR_TOP_Y = 0.4032
+DANGER_LINE_Y = 0.0032 + 350.0 / 4500.0
+DROP_WALL_MARGIN = 10.0 / 4500.0
+CONTAINER_SPAN_X = RIGHT_WALL_INNER_X - LEFT_WALL_INNER_X
+CONTAINER_SPAN_Y = FLOOR_TOP_Y - DANGER_LINE_Y
+SPRITE_SCALE = 197e-6
+
+# Exact fruit physical radii by type id (0 = empty, 1..23 = Cherry..Blueberry).
+FRUIT_RADII: tuple[float, ...] = (
+    0.0,
+    98 * 0.5007070063694267 * SPRITE_SCALE,
+    132 * 0.5 * SPRITE_SCALE,
+    200 * 0.5 * SPRITE_SCALE,
+    208 * 0.5 * SPRITE_SCALE,
+    265 * 0.5 * SPRITE_SCALE,
+    341 * 0.5 * SPRITE_SCALE,
+    394 * 0.5 * SPRITE_SCALE,
+    484 * 0.4839186335599873 * SPRITE_SCALE,
+    536 * 0.5 * SPRITE_SCALE,
+    660 * 0.5 * SPRITE_SCALE,
+    778 * 0.49924357034795763 * SPRITE_SCALE,
+    113 * 0.4327431046821617 * SPRITE_SCALE,
+    132 * 0.5 * SPRITE_SCALE,
+    200 * 0.4731308966763676 * SPRITE_SCALE,
+    208 * 0.5 * SPRITE_SCALE,
+    265 * 0.5 * SPRITE_SCALE,
+    341 * 0.5 * SPRITE_SCALE,
+    394 * 0.5 * SPRITE_SCALE,
+    484 * 0.49018336302281945 * SPRITE_SCALE,
+    536 * 0.5 * SPRITE_SCALE,
+    660 * 0.5 * SPRITE_SCALE,
+    778 * 0.5 * SPRITE_SCALE,
+    150 * 0.37282330897417126 * SPRITE_SCALE,
+    *([0.01] * 8),
+)
+
+FRUIT_GEOM_FEATURES = 8
+COLUMN_LOCAL_SCALARS = 9
 
 
 @dataclass(frozen=True)
@@ -58,8 +102,13 @@ class PolicyValueNet(nn.Module):
         self.layout = layout
         self.config = config
         width = config.width
+        self.register_buffer("radii", torch.tensor(FRUIT_RADII, dtype=torch.float32))
         self.type_embedding = nn.Embedding(TYPE_SLOTS, width)
-        self.position = nn.Linear(2, width)
+        self.position = nn.Sequential(
+            nn.Linear(FRUIT_GEOM_FEATURES, width),
+            nn.ReLU(),
+            nn.Linear(width, width),
+        )
         self.board_token = nn.Parameter(torch.zeros(1, 1, width))
         block = nn.TransformerEncoderLayer(
             width, config.heads, 2 * width, dropout=0.0, batch_first=True
@@ -69,36 +118,191 @@ class PolicyValueNet(nn.Module):
         self.next_embedding = nn.Embedding(TYPE_SLOTS, width)
         self.bag = nn.Linear(layout.bag_types, width)
         self.trunk = nn.Sequential(
-            nn.Linear(5 * width, config.hidden),
+            nn.Linear(6 * width, config.hidden),
             nn.ReLU(),
             nn.Linear(config.hidden, config.hidden),
             nn.ReLU(),
         )
         self.policy = nn.Linear(config.hidden, layout.columns)
+        self.column_head = nn.Sequential(
+            nn.Linear(config.hidden + 2 * width + COLUMN_LOCAL_SCALARS, width),
+            nn.ReLU(),
+            nn.Linear(width, 1),
+        )
         self.value = nn.Linear(config.hidden, 1)
 
     def forward(self, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """rows [B, observation_size] -> column logits [B, columns], value [B]."""
         observation = split_observation(rows, self.layout)
-        empty = observation.types == 0
-        fruit = self.type_embedding(observation.types) + self.position(observation.positions)
+        types = observation.types.clamp(0, TYPE_SLOTS - 1)
+        held = observation.held.clamp(0, TYPE_SLOTS - 1)
+        nxt = observation.next.clamp(0, TYPE_SLOTS - 1)
+        empty = types == 0
+        present = (~empty).float()
+
+        raw_x = observation.positions[:, :, 0] / POSITION_SCALE
+        raw_y = observation.positions[:, :, 1] / POSITION_SCALE
+        fruit_r = self.radii[types]
+        held_r = self.radii[held]
+
+        norm_x = ((raw_x - LEFT_WALL_INNER_X) / CONTAINER_SPAN_X) * present
+        norm_y = ((raw_y - DANGER_LINE_Y) / CONTAINER_SPAN_Y) * present
+        norm_r = (fruit_r / CONTAINER_SPAN_X) * present
+        top_clearance = (((raw_y - fruit_r) - DANGER_LINE_Y) / CONTAINER_SPAN_Y) * present + (
+            1.0 - present
+        )
+        danger_alarm = torch.relu(1.0 - top_clearance * 3.5) * present
+        matches_held = (types == held.unsqueeze(1)).float() * present
+        matches_next = (types == nxt.unsqueeze(1)).float() * present
+        matches_chain = (types == (held.unsqueeze(1) + 1)).float() * present
+
+        geom = torch.stack(
+            [
+                norm_x,
+                norm_y,
+                norm_r,
+                top_clearance,
+                danger_alarm,
+                matches_held,
+                matches_next,
+                matches_chain,
+            ],
+            dim=-1,
+        )
+        fruit = (self.type_embedding(types) + self.position(geom)) * present.unsqueeze(-1)
         tokens = torch.cat([self.board_token.expand(len(rows), -1, -1), fruit], dim=1)
         padding = torch.cat([torch.zeros_like(empty[:, :1]), empty], dim=1)
         encoded = self.encoder(tokens, src_key_padding_mask=padding)
-        present = (~empty).unsqueeze(-1).float()
-        fruit_mean = (encoded[:, 1:] * present).sum(1) / present.sum(1).clamp(min=1)
+
+        present_mask = present.unsqueeze(-1)
+        encoded_fruits = encoded[:, 1:] * present_mask
+        fruit_mean = encoded_fruits.sum(1) / present_mask.sum(1).clamp(min=1.0)
+        has_any = (present_mask.sum(1) > 0).float()
+        fruit_max = (
+            encoded[:, 1:].masked_fill(empty.unsqueeze(-1), -1e4).max(dim=1).values * has_any
+        )
+
         joined = torch.cat(
             [
                 encoded[:, 0],
                 fruit_mean,
-                self.held_embedding(observation.held),
-                self.next_embedding(observation.next),
+                fruit_max,
+                self.held_embedding(held),
+                self.next_embedding(nxt),
                 self.bag(observation.bag),
             ],
             dim=-1,
         )
         features = self.trunk(joined)
-        return self.policy(features), self.value(features).squeeze(-1)
+        column_logits = self._score_columns(
+            features,
+            encoded_fruits,
+            raw_x,
+            raw_y,
+            fruit_r,
+            held_r,
+            danger_alarm,
+            matches_held,
+            matches_next,
+            matches_chain,
+            present,
+        )
+        return self.policy(features) + column_logits, self.value(features).squeeze(-1)
+
+    def _score_columns(
+        self,
+        features: torch.Tensor,
+        encoded_fruits: torch.Tensor,
+        raw_x: torch.Tensor,
+        raw_y: torch.Tensor,
+        fruit_r: torch.Tensor,
+        held_r: torch.Tensor,
+        danger_alarm: torch.Tensor,
+        matches_held: torch.Tensor,
+        matches_next: torch.Tensor,
+        matches_chain: torch.Tensor,
+        present: torch.Tensor,
+    ) -> torch.Tensor:
+        """Analytical circle-drop raycast at each drop column's exact world coordinate x_c."""
+        columns = self.layout.columns
+        steps = torch.linspace(0.0, 1.0, columns, device=features.device)
+        margin = held_r + DROP_WALL_MARGIN
+        min_x = LEFT_WALL_INNER_X + margin
+        max_x = RIGHT_WALL_INNER_X - margin
+        col_x = min_x.unsqueeze(1) + (max_x - min_x).unsqueeze(1) * steps.unsqueeze(0)
+
+        dx = raw_x.unsqueeze(1) - col_x.unsqueeze(2)
+        contact_r = (held_r.unsqueeze(1).unsqueeze(2) + fruit_r.unsqueeze(1)).clamp(min=1e-4)
+        norm_dx = dx / contact_r
+        present_col = present.unsqueeze(1)
+
+        # Exact circle-on-circle contact height: y_hit = y_m - sqrt(R^2 - dx^2).
+        in_shaft = (norm_dx.abs() < 1.0) & (present_col > 0.5)
+        dy_contact = torch.sqrt((contact_r.square() - dx.square()).clamp(min=0.0))
+        floor_y = (FLOOR_TOP_Y - held_r).unsqueeze(1).unsqueeze(2)
+        y_hit = torch.where(in_shaft, raw_y.unsqueeze(1) - dy_contact, floor_y)
+
+        # First-contact fruit is the one with the minimum y_hit (highest point in the shaft).
+        hit_score = -y_hit / CONTAINER_SPAN_Y * 35.0
+        hit_score = hit_score.masked_fill(~in_shaft, -1e4)
+        has_hit = in_shaft.any(dim=-1, keepdim=True).float()
+        first_hit_attn = torch.softmax(hit_score, dim=-1) * in_shaft.float()
+        first_hit_attn = first_hit_attn / first_hit_attn.sum(dim=-1, keepdim=True).clamp(min=1e-5)
+
+        min_y_hit = y_hit.min(dim=-1).values
+        impact_top_y = min_y_hit - held_r.unsqueeze(1)
+        impact_clearance = (impact_top_y - DANGER_LINE_Y) / CONTAINER_SPAN_Y
+        impact_kill_alarm = torch.relu(1.0 - impact_clearance * 4.0)
+
+        # Roll direction off first-contact fruit: sin(theta) = (x_m - x_c) / R.
+        sin_theta = (norm_dx.clamp(-1.0, 1.0) * first_hit_attn).sum(dim=-1)
+        hit_x = (raw_x.unsqueeze(1) * first_hit_attn).sum(dim=-1)
+        hit_r = (contact_r * first_hit_attn).sum(dim=-1)
+        roll_dir = torch.where(sin_theta >= 0.0, -1.0, 1.0)
+        roll_pocket_x = (hit_x + roll_dir * hit_r * 0.85).clamp(
+            LEFT_WALL_INNER_X, RIGHT_WALL_INNER_X
+        )
+
+        pocket_dx = (raw_x.unsqueeze(1) - roll_pocket_x.unsqueeze(2)) / contact_r
+        pocket_dy = (raw_y.unsqueeze(1) - min_y_hit.unsqueeze(2)) / CONTAINER_SPAN_Y
+        pocket_dist2 = pocket_dx.square() + (pocket_dy * 3.0).square()
+        pocket_weight = torch.exp(-0.5 * pocket_dist2) * present_col * has_hit
+        pocket_norm = pocket_weight / pocket_weight.sum(dim=-1, keepdim=True).clamp(min=1e-5)
+
+        near_weight = torch.exp(-0.5 * (norm_dx / 1.4).square()) * present_col
+        near_norm = near_weight / near_weight.sum(dim=-1, keepdim=True).clamp(min=1e-5)
+        col_near_encoded = torch.bmm(near_norm, encoded_fruits)
+        col_surface_encoded = torch.bmm(first_hit_attn, encoded_fruits)
+
+        col_instant_merge = (matches_held.unsqueeze(1) * first_hit_attn).sum(dim=-1)
+        col_next_merge = (matches_next.unsqueeze(1) * first_hit_attn).sum(dim=-1)
+        col_chain_merge = (matches_chain.unsqueeze(1) * first_hit_attn).sum(dim=-1)
+        col_roll_merge = (matches_held.unsqueeze(1) * pocket_norm).sum(dim=-1)
+        col_roll_chain = (matches_chain.unsqueeze(1) * pocket_norm).sum(dim=-1)
+        col_danger = torch.maximum(
+            impact_kill_alarm, (danger_alarm.unsqueeze(1) * first_hit_attn).sum(dim=-1)
+        )
+        col_pos = steps.unsqueeze(0).expand(len(features), -1)
+
+        scalars = torch.stack(
+            [
+                1.0 - impact_clearance.clamp(-0.5, 1.5),
+                col_danger,
+                col_instant_merge,
+                col_next_merge,
+                col_chain_merge,
+                col_roll_merge,
+                col_roll_chain,
+                sin_theta,
+                col_pos,
+            ],
+            dim=-1,
+        )
+        expanded_global = features.unsqueeze(1).expand(-1, columns, -1)
+        col_input = torch.cat(
+            [expanded_global, col_near_encoded, col_surface_encoded, scalars], dim=-1
+        )
+        return self.column_head(col_input).squeeze(-1)
 
 
 def pick_device() -> torch.device:
