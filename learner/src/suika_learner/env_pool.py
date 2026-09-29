@@ -9,6 +9,7 @@ when they start, so Python keeps no copy of it.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import threading
 from collections.abc import Callable
@@ -26,6 +27,13 @@ CLOSE_TIMEOUT_SECONDS = 10
 # A start board lost as soon as it settles is replaced this many times, then the container starts
 # empty (an empty container can never be lost).
 START_RETRIES = 3
+# Workers get their own process group, so a Ctrl+C or stop signal meant for the run reaches only
+# Python, which saves and then closes them; a worker exits once its input closes.
+OWN_PROCESS_GROUP = (
+    {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    if os.name == "nt"
+    else {"start_new_session": True}
+)
 
 
 class EnvWorkerError(RuntimeError):
@@ -77,6 +85,7 @@ class _Worker:
             text=True,
             encoding="utf-8",
             bufsize=1,
+            **OWN_PROCESS_GROUP,
         )
         self._relay = threading.Thread(target=self._relay_errors, args=(log,), daemon=True)
         self._relay.start()
