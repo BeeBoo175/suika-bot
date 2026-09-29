@@ -1,8 +1,10 @@
-"""Plays a trained network against random columns on identical fruit sequences (slice 2's check).
+"""Plays two players on identical fruit sequences and starting boards, and compares them.
 
-Both players get the same seeds; each game runs until death or the drop cap. The report gives drops
-survived and score for both, and the paired difference per seed with a bootstrap 95% interval. The
-check passes when the interval for drops survived lies above zero.
+The player is a saved network; the opponent is another saved network (`--baseline`) or random
+columns. Every seed is played from an empty container, and `--late` more seeds start from fixed
+recorded boards. Each game runs until death or the drop cap. The report gives drops survived and
+score for both, and the paired difference per game with a bootstrap 95% interval; the check passes
+when that interval for drops survived lies above zero.
 Usage: cd learner; uv run suika-play-check --model ../.cache/models/imitation.pt
 """
 
@@ -18,13 +20,17 @@ import numpy as np
 import torch
 
 from suika_learner.env_pool import EnvPool
+from suika_learner.expert_data import DEFAULT_COLUMNS, default_dataset, load
 from suika_learner.imitation import default_model
 from suika_learner.log import Log
-from suika_learner.model import load_network, pick_device
+from suika_learner.model import PolicyValueNet, load_network, pick_device
+from suika_learner.starts import fixed_late_starts
 
 SOURCE = "play-check"
 BOOTSTRAP_SAMPLES = 4000
 SPARE_CORES = 2
+THROWAWAY_SEED = -1
+LATE_START_SEED = 7
 Policy = Callable[[np.ndarray], np.ndarray]
 
 
@@ -37,26 +43,33 @@ class GameRecord:
 
 
 def play(
-    pool: EnvPool, policy: Policy, seeds: list[int], max_drops: int, log: Log
+    pool: EnvPool,
+    policy: Policy,
+    seeds: list[int],
+    max_drops: int,
+    log: Log,
+    starts: dict[int, dict] | None = None,
 ) -> list[GameRecord]:
-    """Plays one game per seed with `policy`. Games that end early free their slot for the next
-    seed; once every seed has a slot, idle slots play throwaway games that are not recorded."""
+    """Plays one game per seed with `policy`, from `starts[seed]` when given. Games that end early
+    free their slot for the next seed; once every seed has a slot, idle slots play throwaway games
+    that are not recorded."""
+    starts = starts or {}
     queue = list(seeds)
-    current: list[int | None] = []
-    for _ in range(pool.size):
-        current.append(queue.pop(0) if queue else None)
-    throwaway = -1
-    starting = [seed if seed is not None else throwaway for seed in current]
-    observations = pool.reset(list(range(pool.size)), starting)
+    current: list[int | None] = [queue.pop(0) if queue else None for _ in range(pool.size)]
+
+    def reset(games: list[int]) -> np.ndarray:
+        seeds_now = [current[g] if current[g] is not None else THROWAWAY_SEED for g in games]
+        return pool.reset(games, seeds_now, [starts.get(seed) for seed in seeds_now])
+
+    observations = reset(list(range(pool.size)))
     scores = np.zeros(pool.size)
     records: list[GameRecord] = []
     while len(records) < len(seeds):
         batch = pool.step(policy(observations))
         observations = batch.observations
         scores += batch.score_gain
-        finished = batch.died | (batch.drops >= max_drops)
-        restart_games, restart_seeds = [], []
-        for game in np.flatnonzero(finished).tolist():
+        finished = np.flatnonzero(batch.died | (batch.drops >= max_drops)).tolist()
+        for game in finished:
             if current[game] is not None:
                 records.append(
                     GameRecord(
@@ -67,22 +80,19 @@ def play(
                     )
                 )
             current[game] = queue.pop(0) if queue else None
-            restart_games.append(game)
-            restart_seeds.append(current[game] if current[game] is not None else throwaway)
             scores[game] = 0
-        if restart_games:
-            observations[restart_games] = pool.reset(restart_games, restart_seeds)
-        if finished.any():
+        if finished:
+            observations[finished] = reset(finished)
             log.info(SOURCE, f"{len(records)}/{len(seeds)} games done")
     return sorted(records, key=lambda record: record.seed)
 
 
-def network_policy(model: Path) -> Policy:
-    device = pick_device()
-    network = load_network(model, device)
+def greedy_policy(network: PolicyValueNet, device: torch.device) -> Policy:
+    """The network's highest-scoring column every drop."""
 
     @torch.no_grad()
     def choose(observations: np.ndarray) -> np.ndarray:
+        network.eval()
         logits, _ = network(torch.from_numpy(observations).to(device))
         return logits.argmax(-1).cpu().numpy()
 
@@ -112,10 +122,22 @@ def describe(name: str, records: list[GameRecord]) -> str:
     )
 
 
+def compare(player: list[GameRecord], baseline: list[GameRecord]) -> str:
+    differences = np.array([a.drops - b.drops for a, b in zip(player, baseline, strict=True)])
+    low, high = paired_interval(differences)
+    verdict = "PASS" if low > 0 else "FAIL"
+    return (
+        f"player minus baseline, drops survived per game: mean {differences.mean():+.0f} "
+        f"[{low:+.0f}, {high:+.0f}]; check: {verdict}"
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", type=Path, default=default_model())
-    parser.add_argument("--seeds", type=int, default=64, help="games per player")
+    parser.add_argument("--baseline", type=Path, help="a saved network; random columns if unset")
+    parser.add_argument("--seeds", type=int, default=64, help="games from an empty container")
+    parser.add_argument("--late", type=int, default=0, help="extra games from recorded boards")
     parser.add_argument("--first-seed", type=int, default=100_000)
     parser.add_argument("--max-drops", type=int, default=1000)
     parser.add_argument("--workers", type=int, default=max((os.cpu_count() or 4) - SPARE_CORES, 1))
@@ -123,28 +145,29 @@ def main() -> None:
     parser.add_argument("--log", type=Path, help="also append the log to this file")
     args = parser.parse_args()
     log = Log(args.log)
-    seeds = list(range(args.first_seed, args.first_seed + args.seeds))
-    policy = network_policy(args.model)
-    with EnvPool(args.workers, args.games, policy_columns(args.model), log) as pool:
-        log.info(SOURCE, f"network {args.model.name} on {len(seeds)} seeds")
-        trained = play(pool, policy, seeds, args.max_drops, log)
-        log.info(SOURCE, "random columns on the same seeds")
-        baseline = play(pool, random_policy(pool.layout.columns, 0), seeds, args.max_drops, log)
-    log.info(SOURCE, describe("network", trained))
-    log.info(SOURCE, describe("random", baseline))
-    differences = np.array([a.drops - b.drops for a, b in zip(trained, baseline, strict=True)])
-    low, high = paired_interval(differences)
-    verdict = "PASS" if low > 0 else "FAIL"
-    log.info(
-        SOURCE,
-        f"network minus random, drops survived per seed: mean {differences.mean():+.0f} "
-        f"[{low:+.0f}, {high:+.0f}]; check: {verdict}",
-    )
-
-
-def policy_columns(model: Path) -> int:
-    saved = torch.load(model, map_location="cpu", weights_only=True)
-    return saved["layout"]["columns"]
+    device = pick_device()
+    network = load_network(args.model, device)
+    seeds = list(range(args.first_seed, args.first_seed + args.seeds + args.late))
+    starts: dict[int, dict] = {}
+    if args.late:
+        boards = fixed_late_starts(
+            load(default_dataset(DEFAULT_COLUMNS)), args.late, LATE_START_SEED
+        )
+        starts = dict(zip(seeds[args.seeds :], boards, strict=True))
+    with EnvPool(args.workers, args.games, network.layout.columns, log) as pool:
+        log.info(SOURCE, f"player {args.model.name}: {args.seeds} empty and {args.late} late games")
+        player = play(pool, greedy_policy(network, device), seeds, args.max_drops, log, starts)
+        if args.baseline:
+            baseline_policy = greedy_policy(load_network(args.baseline, device), device)
+            baseline_name = args.baseline.name
+        else:
+            baseline_policy = random_policy(pool.layout.columns, 0)
+            baseline_name = "random columns"
+        log.info(SOURCE, f"baseline {baseline_name} on the same games")
+        baseline = play(pool, baseline_policy, seeds, args.max_drops, log, starts)
+    log.info(SOURCE, describe("player", player))
+    log.info(SOURCE, describe("baseline", baseline))
+    log.info(SOURCE, compare(player, baseline))
 
 
 if __name__ == "__main__":

@@ -25,8 +25,10 @@ def format_line(source: str, level: str, message: str, now: datetime | None = No
 class Log:
     """Writes stamped lines from any thread; one instance per run."""
 
-    def __init__(self, path: Path | None = None):
+    def __init__(self, path: Path | None = None, echo: bool = True):
+        """`echo` False keeps lines off stdout; with no path either, the log is silent."""
         self.path = path
+        self.echo = echo
         self._lock = threading.Lock()
         if path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -34,7 +36,8 @@ class Log:
     def write(self, source: str, level: str, message: str) -> None:
         line = format_line(source, level, message)
         with self._lock:
-            print(line, file=sys.stdout, flush=True)
+            if self.echo:
+                print(line, file=sys.stdout, flush=True)
             if self.path is not None:
                 with self.path.open("a", encoding="utf-8") as file:
                     file.write(line + "\n")
