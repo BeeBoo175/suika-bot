@@ -21,10 +21,13 @@ from suika_learner.starts import StartSampler
 
 @dataclass(frozen=True)
 class RewardConfig:
-    discount: float = 0.995
+    discount: float = 0.997
     gae_lambda: float = 0.95
-    # Points per drop are about ten; this weight makes them worth about a tenth of surviving.
-    score_weight: float = 0.01
+    # Points per drop are about ten; this weight rewards merges that clear and compact the pile.
+    score_weight: float = 0.025
+    death_penalty: float = 0.5
+    clutter_penalty: float = 0.015
+    clutter_threshold: int = 12
     # Values reach about 1 / (1 - discount) drops; scaled so the critic predicts numbers near one.
     reward_scale: float = 0.01
     max_episode_drops: int = 2000
@@ -70,6 +73,7 @@ class Collector:
         self.starts = starts
         self.reward = reward
         self.device = device
+        self.use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
         self.next_seed = seed
         self.episodes = EpisodeLog()
         self.restart()
@@ -92,15 +96,47 @@ class Collector:
 
     @torch.no_grad()
     def _act(self, observations: np.ndarray) -> tuple[torch.Tensor, ...]:
-        rows = torch.from_numpy(observations).to(self.device)
-        logits, values = self.network(rows)
+        rows = torch.from_numpy(observations).to(self.device, non_blocking=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_bf16):
+            logits, values = self.network(rows)
+        logits = logits.float()
+        values = values.float()
         distribution = torch.distributions.Categorical(logits=logits)
         actions = distribution.sample()
         return rows, actions, distribution.log_prob(actions), values
 
     @torch.no_grad()
     def _values(self, observations: np.ndarray) -> torch.Tensor:
-        return self.network(torch.from_numpy(observations).to(self.device))[1]
+        rows = torch.from_numpy(observations).to(self.device, non_blocking=True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.use_bf16):
+            return self.network(rows)[1].float()
+
+    def _finish_half(
+        self,
+        game_offset: int,
+        batch,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        config = self.reward
+        end_offset = game_offset + len(batch.score_gain)
+        self.scores[game_offset:end_offset] += batch.score_gain
+        alive = (~batch.died).astype(np.float32)
+        clutter = np.maximum(batch.fruit_count - config.clutter_threshold, 0) * (
+            config.clutter_penalty
+        )
+        step_points = 1.0 + config.score_weight * batch.score_gain - clutter
+        died_penalty = batch.died.astype(np.float32) * config.death_penalty
+        rewards = (alive * step_points - died_penalty) * config.reward_scale
+        capped = (batch.drops >= config.max_episode_drops) & ~batch.died
+        rewards_t = torch.from_numpy(rewards.astype(np.float32)).to(self.device, non_blocking=True)
+        if capped.any():
+            rewards_t[capped] += config.discount * self._values(batch.observations[capped])
+        done = batch.died | capped
+        self.observations[game_offset:end_offset] = batch.observations
+        ended_local = np.flatnonzero(done).tolist()
+        if ended_local:
+            ended_global = [game_offset + idx for idx in ended_local]
+            self._end(ended_global, batch.drops[ended_local], capped[ended_local])
+        return rewards_t, torch.from_numpy(done).to(self.device, non_blocking=True)
 
     def collect(self, steps: int) -> Rollout:
         self.network.eval()
@@ -108,40 +144,58 @@ class Collector:
             name: []
             for name in ("observations", "actions", "log_probs", "values", "rewards", "dones")
         }
-        config = self.reward
-        for _ in range(steps):
-            rows, actions, log_probs, values = self._act(self.observations)
-            batch = self.pool.step(actions.cpu().numpy())
-            self.scores += batch.score_gain
-            rewards = (1.0 + config.score_weight * batch.score_gain) * config.reward_scale
-            capped = (batch.drops >= config.max_episode_drops) & ~batch.died
-            rewards = torch.from_numpy(rewards.astype(np.float32)).to(self.device)
-            if capped.any():
-                rewards[capped] += config.discount * self._values(batch.observations[capped])
-            done = batch.died | capped
-            for name, value in (
-                ("observations", rows),
-                ("actions", actions),
-                ("log_probs", log_probs),
-                ("values", values),
-                ("rewards", rewards),
-                ("dones", torch.from_numpy(done).to(self.device)),
-            ):
-                record[name].append(value)
-            self.observations = batch.observations
-            ended = np.flatnonzero(done).tolist()
-            if ended:
-                self._end(ended, batch.drops, capped)
+        worker_count = getattr(self.pool, "worker_count", 1)
+        if worker_count >= 2:
+            mid_worker = worker_count // 2
+            mid_game = mid_worker * self.pool.games_per_worker
+            slice_a = slice(0, mid_worker)
+            slice_b = slice(mid_worker, worker_count)
+            for _ in range(steps):
+                rows_a, act_a, logp_a, val_a = self._act(self.observations[:mid_game])
+                self.pool.step_start(slice_a, act_a.cpu().numpy())
+
+                rows_b, act_b, logp_b, val_b = self._act(self.observations[mid_game:])
+                self.pool.step_start(slice_b, act_b.cpu().numpy())
+
+                batch_a = self.pool.step_finish(slice_a)
+                rew_a, done_a = self._finish_half(0, batch_a)
+
+                batch_b = self.pool.step_finish(slice_b)
+                rew_b, done_b = self._finish_half(mid_game, batch_b)
+
+                for name, value in (
+                    ("observations", torch.cat([rows_a, rows_b], dim=0)),
+                    ("actions", torch.cat([act_a, act_b], dim=0)),
+                    ("log_probs", torch.cat([logp_a, logp_b], dim=0)),
+                    ("values", torch.cat([val_a, val_b], dim=0)),
+                    ("rewards", torch.cat([rew_a, rew_b], dim=0)),
+                    ("dones", torch.cat([done_a, done_b], dim=0)),
+                ):
+                    record[name].append(value)
+        else:
+            for _ in range(steps):
+                rows, actions, log_probs, values = self._act(self.observations)
+                batch = self.pool.step(actions.cpu().numpy())
+                rewards, dones = self._finish_half(0, batch)
+                for name, value in (
+                    ("observations", rows),
+                    ("actions", actions),
+                    ("log_probs", log_probs),
+                    ("values", values),
+                    ("rewards", rewards),
+                    ("dones", dones),
+                ):
+                    record[name].append(value)
         return Rollout(
             **{name: torch.stack(values) for name, values in record.items()},
             last_values=self._values(self.observations),
         )
 
     def _end(self, games: list[int], drops: np.ndarray, capped: np.ndarray) -> None:
-        for game in games:
-            self.episodes.drops.append(int(drops[game]))
+        for idx, game in enumerate(games):
+            self.episodes.drops.append(int(drops[idx]))
             self.episodes.scores.append(float(self.scores[game]))
-            self.episodes.capped += int(capped[game])
+            self.episodes.capped += int(capped[idx])
             self.scores[game] = 0
         self.observations[games] = self.pool.reset(
             games, self._seeds(len(games)), self.starts.sample(len(games)), self._replacement

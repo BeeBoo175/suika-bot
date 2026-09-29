@@ -87,3 +87,28 @@ def test_warm_up_teaches_the_critic_without_moving_the_policy_far_from_the_exper
     assert not stats["learnsPolicy"]
     assert stats["anchor"] < 0.05
     assert rollout.observations.shape == (8, 4, LAYOUT.observation_size)
+
+
+def test_post_warmup_update_reports_and_uses_decayed_anchor_pull():
+    torch.manual_seed(0)
+    network = PolicyValueNet(LAYOUT)
+    anchor = PolicyValueNet(LAYOUT)
+    anchor.load_state_dict(network.state_dict())
+    with EnvPool(workers=1, games_per_worker=2, columns=8, log=Log(echo=False)) as pool:
+        sampler = StartSampler(expert_rows(MIN_START_DROP + 1), 0.0, np.random.default_rng(0))
+        collector = Collector(pool, network, sampler, RewardConfig(), torch.device("cpu"), seed=1)
+        rollout = collector.collect(4)
+    advantage, returns = advantages(rollout, RewardConfig())
+    optimizer = torch.optim.Adam(network.parameters(), lr=1e-3)
+    config = PpoConfig(
+        minibatch=8,
+        value_warmup_rounds=5,
+        anchor_rounds=10,
+        min_anchor_weight=0.15,
+        warmup_anchor_weight=1.0,
+    )
+    stats = update(
+        network, optimizer, anchor, rollout, advantage, returns, config, round_number=20
+    )
+    assert stats["learnsPolicy"]
+    assert stats["anchorWeight"] == pytest.approx(0.15)
