@@ -29,11 +29,20 @@ export interface StepRequest {
   readonly actions: readonly number[];
 }
 
-export type EnvRequest = ResetRequest | StepRequest;
+export interface ProbeRequest {
+  readonly op: "probe";
+  readonly candidates: readonly (readonly number[])[];
+}
+
+export type EnvRequest = ResetRequest | StepRequest | ProbeRequest;
 
 export type EnvResponse =
   | { readonly observations: number[][]; readonly over: boolean[] }
   | { readonly observations: number[][]; readonly results: StepResult[] }
+  | {
+      readonly observations: number[][][];
+      readonly results: { readonly scoreGain: number; readonly died: boolean; readonly fruitCount: number }[][];
+    }
   | { readonly error: string };
 
 /** What a worker announces when it is ready: its games and how observations are laid out. */
@@ -78,6 +87,9 @@ export class EnvServer {
       if (request.op === "step") {
         return this.step(request);
       }
+      if (request.op === "probe") {
+        return this.probe(request);
+      }
       return { error: `unknown op ${JSON.stringify((request as { op?: unknown }).op)}` };
     } catch (error) {
       return { error: error instanceof Error ? error.message : String(error) };
@@ -116,6 +128,25 @@ export class EnvServer {
     request.actions.forEach((column, index) => this.envs[index]!.checkColumn(column));
     const results = this.envs.map((env, i) => env.step(request.actions[i]!));
     return { observations: this.envs.map((env) => env.observation()), results };
+  }
+
+  private probe(request: ProbeRequest): EnvResponse {
+    if (request.candidates.length !== this.envs.length) {
+      throw new Error(
+        `probe needs one candidate list per game (${this.envs.length}), got ${request.candidates.length}`,
+      );
+    }
+    const over = this.envs.flatMap((env, index) => (env.isOver ? [index] : []));
+    if (over.length > 0) {
+      throw new Error(`games ${over.join(", ")} are over; reset them before probing`);
+    }
+    const perGame = this.envs.map((env, i) => env.probe(request.candidates[i]!));
+    return {
+      observations: perGame.map((items) => items.map((item) => item.observation)),
+      results: perGame.map((items) =>
+        items.map(({ scoreGain, died, fruitCount }) => ({ scoreGain, died, fruitCount })),
+      ),
+    };
   }
 
   private startBoard(start: Start): StartBoard | null {

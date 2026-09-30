@@ -61,6 +61,16 @@ class StepBatch:
     fruit_count: np.ndarray  # [games] int
 
 
+@dataclass(frozen=True)
+class ProbeBatch:
+    """Non-destructive lookahead results for K candidate columns per game."""
+
+    observations: np.ndarray  # [games, K, observation_size] float32
+    score_gain: np.ndarray  # [games, K] float32
+    died: np.ndarray  # [games, K] bool
+    fruit_count: np.ndarray  # [games, K] int
+
+
 def _layout(ready: dict) -> Layout:
     return Layout(
         games=ready["games"],
@@ -265,6 +275,40 @@ class EnvPool:
         all_workers = slice(None)
         self.step_start(all_workers, columns)
         return self.step_finish(all_workers)
+
+    def probe(self, candidates: np.ndarray) -> ProbeBatch:
+        """Non-destructively simulates K candidate columns per game across all workers."""
+        arr = np.asarray(candidates, dtype=np.int64)
+        if arr.ndim != 2 or arr.shape[0] != self.size or arr.shape[1] < 1:
+            raise ValueError(
+                f"probe needs shape ({self.size}, K) with K >= 1, got {arr.shape}"
+            )
+        if arr.min() < 0 or arr.max() >= self.layout.columns:
+            raise ValueError(f"columns must lie in 0..{self.layout.columns - 1}")
+        per_worker = arr.reshape(len(self._workers), self.games_per_worker, arr.shape[1])
+        for worker, cand_slice in zip(self._workers, per_worker, strict=True):
+            worker.send({"op": "probe", "candidates": cand_slice.tolist()})
+        answers = _answers(self._workers)
+        obs = np.asarray(
+            [game_obs for answer in answers for game_obs in answer["observations"]],
+            dtype=np.float32,
+        )
+        results = [game_res for answer in answers for game_res in answer["results"]]
+        score_gain = np.asarray(
+            [[r["scoreGain"] for r in game_res] for game_res in results], dtype=np.float32
+        )
+        died = np.asarray(
+            [[r["died"] for r in game_res] for game_res in results], dtype=bool
+        )
+        fruit_count = np.asarray(
+            [[r["fruitCount"] for r in game_res] for game_res in results], dtype=np.int64
+        )
+        return ProbeBatch(
+            observations=obs,
+            score_gain=score_gain,
+            died=died,
+            fruit_count=fruit_count,
+        )
 
     def close(self) -> None:
         for worker in self._workers:

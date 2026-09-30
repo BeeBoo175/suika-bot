@@ -1,0 +1,42 @@
+"""Tests for non-destructive EnvPool probing and 1-ply Policy+Value search."""
+
+import numpy as np
+import torch
+
+from suika_learner.env_pool import EnvPool
+from suika_learner.expert_data import ObservationLayout
+from suika_learner.log import Log
+from suika_learner.model import PolicyValueNet
+from suika_learner.search import SearchConfig, search_policy
+
+LAYOUT = ObservationLayout(
+    observation_size=199, max_fruits=64, fruit_fields=3, bag_types=5, columns=8
+)
+
+
+def test_env_pool_probe_is_non_destructive():
+    with EnvPool(workers=1, games_per_worker=2, columns=8, log=Log(echo=False)) as pool:
+        obs0 = pool.reset([0, 1], [42, 43])
+        probed = pool.probe(np.array([[0, 4, 7], [1, 3, 6]], dtype=np.int64))
+        assert probed.observations.shape == (2, 3, LAYOUT.observation_size)
+        assert probed.score_gain.shape == (2, 3)
+        assert probed.died.shape == (2, 3)
+        assert probed.fruit_count.shape == (2, 3)
+        assert np.all(probed.fruit_count == 1)
+        assert not np.any(probed.died)
+
+        # Stepping after probing must produce drops == 1 (probe did not advance game state).
+        stepped = pool.step(np.array([0, 1], dtype=np.int64))
+        assert np.all(stepped.drops == 1)
+        assert stepped.observations.shape == obs0.shape
+
+
+def test_search_policy_chooses_valid_columns():
+    torch.manual_seed(0)
+    network = PolicyValueNet(LAYOUT).eval()
+    with EnvPool(workers=1, games_per_worker=2, columns=8, log=Log(echo=False)) as pool:
+        obs = pool.reset([0, 1], [101, 102])
+        policy = search_policy(pool, network, torch.device("cpu"), SearchConfig(top_k=4))
+        actions = policy(obs)
+        assert actions.shape == (2,)
+        assert np.all((actions >= 0) & (actions < 8))

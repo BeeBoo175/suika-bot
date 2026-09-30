@@ -24,6 +24,7 @@ from suika_learner.expert_data import DEFAULT_COLUMNS, default_dataset, load
 from suika_learner.imitation import default_model
 from suika_learner.log import Log
 from suika_learner.model import PolicyValueNet, load_network, pick_device
+from suika_learner.search import SearchConfig, search_policy
 from suika_learner.starts import fixed_late_starts
 
 SOURCE = "play-check"
@@ -142,6 +143,18 @@ def main() -> None:
     parser.add_argument("--max-drops", type=int, default=1000)
     parser.add_argument("--workers", type=int, default=max((os.cpu_count() or 4) - SPARE_CORES, 1))
     parser.add_argument("--games", type=int, default=2, help="games per worker")
+    parser.add_argument(
+        "--search-top-k",
+        type=int,
+        default=0,
+        help="if > 0, run 1-ply policy+value physics lookahead over the top-K policy columns",
+    )
+    parser.add_argument(
+        "--prior-weight",
+        type=float,
+        default=0.02,
+        help="policy log-prior tie-breaker weight during search",
+    )
     parser.add_argument("--log", type=Path, help="also append the log to this file")
     args = parser.parse_args()
     log = Log(args.log)
@@ -155,8 +168,19 @@ def main() -> None:
         )
         starts = dict(zip(seeds[args.seeds :], boards, strict=True))
     with EnvPool(args.workers, args.games, network.layout.columns, log) as pool:
-        log.info(SOURCE, f"player {args.model.name}: {args.seeds} empty and {args.late} late games")
-        player = play(pool, greedy_policy(network, device), seeds, args.max_drops, log, starts)
+        if args.search_top_k > 0:
+            player_policy = search_policy(
+                pool,
+                network,
+                device,
+                SearchConfig(top_k=args.search_top_k, prior_weight=args.prior_weight),
+            )
+            player_label = f"{args.model.name} (1-ply top-{args.search_top_k})"
+        else:
+            player_policy = greedy_policy(network, device)
+            player_label = args.model.name
+        log.info(SOURCE, f"player {player_label}: {args.seeds} empty and {args.late} late games")
+        player = play(pool, player_policy, seeds, args.max_drops, log, starts)
         if args.baseline:
             baseline_policy = greedy_policy(load_network(args.baseline, device), device)
             baseline_name = args.baseline.name

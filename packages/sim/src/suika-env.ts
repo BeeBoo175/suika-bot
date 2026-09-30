@@ -28,6 +28,14 @@ export interface StepResult {
   readonly fruitCount: number;
 }
 
+/** Non-destructive lookahead result for a single candidate column drop. */
+export interface ProbeResult {
+  readonly observation: number[];
+  readonly scoreGain: number;
+  readonly died: boolean;
+  readonly fruitCount: number;
+}
+
 /**
  * The one observation layout, for practice games and recorded expert games alike: fruit slots
  * sorted bottom first, then the held and next fruit, then how many of each small fruit (cherry
@@ -143,6 +151,40 @@ export class SuikaEnv {
       drops: this.drops,
       fruitCount: game.snapshot().length,
     };
+  }
+
+  /**
+   * Simulates each candidate column on a temporary clone of the current board without mutating
+   * game state or peeking at hidden future fruits in the RNG queue.
+   */
+  probe(candidates: readonly number[]): ProbeResult[] {
+    const game = this.requireGame();
+    if (game.isDead) {
+      throw new Error("the game is over; reset before probing");
+    }
+    const snapshot = game.snapshot();
+    const dropXs = sampleDropColumns(this.held, this.columns);
+    const bagRemaining = this.queue!.remaining();
+    const settledRest = atRest(snapshot);
+    const results: ProbeResult[] = [];
+    for (const column of candidates) {
+      this.checkColumn(column);
+      const sim = new RealGame(settledRest);
+      try {
+        sim.drop(this.held, dropXs[column]!);
+        stepUntilCalm(sim);
+        const after = sim.snapshot();
+        results.push({
+          observation: encodeObservation(after, this.next, FruitType.Cherry, bagRemaining),
+          scoreGain: sim.score,
+          died: sim.isDead,
+          fruitCount: after.length,
+        });
+      } finally {
+        sim.dispose();
+      }
+    }
+    return results;
   }
 
   /** The current board, held and next fruit and bag, encoded by `encodeObservation`. */
