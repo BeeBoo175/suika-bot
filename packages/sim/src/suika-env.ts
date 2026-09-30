@@ -13,8 +13,8 @@ export const OBSERVATION_SIZE = MAX_FRUITS * FRUIT_FIELDS + 2 + BAG_TYPES;
 const CALM_LINEAR_LIMIT = 0.02;
 const CALM_ANGULAR_LIMIT = 4;
 const CALM_QUIET_STEPS = 30;
-/** Lookahead probes stop slightly sooner once calm (0.2s still) to skip redundant idle physics ticks. */
-const PROBE_QUIET_STEPS = 12;
+/** Lookahead probes stop after 20 calm ticks (0.33s still) to preserve slow-roll accuracy. */
+const PROBE_QUIET_STEPS = 20;
 const CALM_MAX_STEPS = 600;
 
 /** A board to start from: fruit at rest at these positions. */

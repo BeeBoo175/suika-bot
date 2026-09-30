@@ -60,6 +60,8 @@ class DistillConfig:
     min_learning_rate: float = 2e-5
     weight_decay: float = 1e-4
     value_weight: float = 0.35
+    kl_weight: float = 0.15
+    entropy_weight: float = 0.03
     td_lambda: float = 0.85
     max_grad_norm: float = 1.0
     validation_share: float = 0.1
@@ -199,7 +201,7 @@ def generate_self_play(
         network,
         device,
         search_cfg,
-        target_temperature=0.04,
+        target_temperature=0.10,
         sample_temperature=sample_temp,
         rng=rng,
     )
@@ -357,6 +359,7 @@ def distill_network(
 ) -> tuple[PolicyValueNet, dict]:
     """Trains a candidate PolicyValueNet on search target policies and realized returns."""
     candidate = copy.deepcopy(champion).to(device)
+    champion.eval()
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     rng = np.random.default_rng(seed)
     order = rng.permutation(len(observations))
@@ -386,10 +389,29 @@ def distill_network(
             br = rets_t[batch_idx].to(device, non_blocking=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 logits, values = candidate(bx)
+                if config.kl_weight > 0.0:
+                    with torch.no_grad():
+                        champ_logits, _ = champion(bx)
             log_p = torch.log_softmax(logits.float(), dim=-1)
             policy_loss = -(bp * log_p).sum(dim=-1).mean()
+            entropy = -(log_p.exp() * log_p).sum(dim=-1).mean()
+            kl_loss = (
+                nn.functional.kl_div(
+                    log_p,
+                    torch.log_softmax(champ_logits.float(), dim=-1),
+                    log_target=True,
+                    reduction="batchmean",
+                )
+                if config.kl_weight > 0.0
+                else 0.0
+            )
             value_loss = nn.functional.mse_loss(values.float(), br)
-            loss = policy_loss + config.value_weight * value_loss
+            loss = (
+                policy_loss
+                + config.kl_weight * kl_loss
+                - config.entropy_weight * entropy
+                + config.value_weight * value_loss
+            )
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(candidate.parameters(), config.max_grad_norm)
@@ -415,10 +437,13 @@ def distill_network(
     val_policy_acc = float(
         (all_v_logits.argmax(dim=-1) == val_targets_p.argmax(dim=-1)).float().mean()
     )
+    val_log_p = torch.log_softmax(all_v_logits, dim=-1)
+    val_policy_entropy = float(-(val_log_p.exp() * val_log_p).sum(dim=-1).mean().item())
     val_value_r2 = explained_variance(all_v_preds, val_targets_r)
     val_value_mse = float(nn.functional.mse_loss(all_v_preds, val_targets_r).item())
     return candidate, {
         "valPolicyAcc": val_policy_acc,
+        "valPolicyEntropy": val_policy_entropy,
         "valValueR2": val_value_r2,
         "valValueMse": val_value_mse,
         "samples": len(observations),
@@ -580,6 +605,7 @@ def _run_alphazero(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
             log.info(
                 SOURCE,
                 f"iteration {iteration}: distill val policy acc {d_stats['valPolicyAcc']:.3f}, "
+                f"ent {d_stats['valPolicyEntropy']:.2f}, "
                 f"val value R2 {d_stats['valValueR2']:.3f}, mse {d_stats['valValueMse']:.5f}",
             )
 
