@@ -20,6 +20,7 @@ suika-expert-data = "suika_learner.expert_data:main"
 suika-imitate = "suika_learner.imitation:main"
 suika-play-check = "suika_learner.play_check:main"
 suika-practice = "suika_learner.practice:main"
+suika-alphazero = "suika_learner.alphazero:main"
 
 # CUDA 12.8 builds of PyTorch; uv picks them for torch only.
 [tool.uv.sources]

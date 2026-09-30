@@ -81,20 +81,39 @@ def _step_reward(
     return (1.0 + reward.score_weight * score_gain - clutter) * reward.reward_scale
 
 
-def search_policy(
+def _q_to_policy_targets(
+    candidates: np.ndarray, q_values: np.ndarray, columns: int, temperature: float
+) -> np.ndarray:
+    """Converts per-candidate search Q-values [G, K] into a full policy target [G, columns]."""
+    games = len(candidates)
+    shifted = (q_values - q_values.max(axis=1, keepdims=True)) / max(temperature, 1e-4)
+    weights = np.exp(np.clip(shifted, -40.0, 0.0))
+    weights = weights / np.maximum(weights.sum(axis=1, keepdims=True), 1e-8)
+    targets = np.zeros((games, columns), dtype=np.float32)
+    row_idx = np.arange(games)[:, None]
+    targets[row_idx, candidates] = weights.astype(np.float32)
+    return targets
+
+
+def search_policy_with_targets(
     pool: EnvPool,
     network: PolicyValueNet,
     device: torch.device,
     config: SearchConfig = SearchConfig(),
-) -> Policy:
-    """1-ply or 2-ply policy-pruned physics lookahead scored by the trained value head."""
-    top_k = min(max(config.top_k, 1), network.layout.columns)
-    ply2_k = min(max(config.ply2_top_k, 0), network.layout.columns)
+    target_temperature: float = 0.05,
+    sample_temperature: float = 0.0,
+    rng: np.random.Generator | None = None,
+) -> Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]]:
+    """1-ply or 2-ply search returning both chosen actions [G] and soft target policies [G, C]."""
+    columns = network.layout.columns
+    top_k = min(max(config.top_k, 1), columns)
+    ply2_k = min(max(config.ply2_top_k, 0), columns)
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     reward = config.reward
+    generator = rng or np.random.default_rng(0)
 
     @torch.no_grad()
-    def choose(observations: np.ndarray) -> np.ndarray:
+    def choose_with_targets(observations: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         network.eval()
         rows = torch.from_numpy(observations).to(device, non_blocking=True)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
@@ -109,35 +128,56 @@ def search_policy(
 
         if ply2_k <= 0:
             expected_v = _bag_expected_values(network, probed1.observations, device, use_bf16)
-            q_values = r1 + reward.discount * expected_v + config.prior_weight * priors
-            q_values = np.where(probed1.died, DEAD_SCORE + config.prior_weight * priors, q_values)
-            best_idx = q_values.argmax(axis=1)
-            return candidates[np.arange(len(candidates)), best_idx]
+            q1 = r1 + reward.discount * expected_v + config.prior_weight * priors
+            q1 = np.where(probed1.died, DEAD_SCORE + config.prior_weight * priors, q1)
+        else:
+            games, k1, obs_size = probed1.observations.shape
+            ply1_rows = torch.from_numpy(probed1.observations.reshape(games * k1, obs_size)).to(
+                device, non_blocking=True
+            )
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                logits2, _ = network(ply1_rows)
+            top_cols2 = torch.topk(logits2.float(), k=ply2_k, dim=-1).indices
+            candidates2 = top_cols2.cpu().numpy().reshape(games, k1, ply2_k)
 
-        # Ply 2: use policy head on every settled ply-1 board to pick top-K2 follow-ups for `next`.
-        games, k1, obs_size = probed1.observations.shape
-        ply1_rows = torch.from_numpy(probed1.observations.reshape(games * k1, obs_size)).to(
-            device, non_blocking=True
-        )
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            logits2, _ = network(ply1_rows)
-        top_cols2 = torch.topk(logits2.float(), k=ply2_k, dim=-1).indices
-        candidates2 = top_cols2.cpu().numpy().reshape(games, k1, ply2_k)
+            probed2 = pool.probe2(candidates, candidates2)
+            expected_v2 = _bag_expected_values(
+                network, probed2.observations, device, use_bf16, fill_held_from_bag=True
+            )
+            r2 = _step_reward(probed2.score_gain, probed2.fruit_count, reward)
+            q2 = (
+                r1[:, :, None]
+                + reward.discount * (r2 + reward.discount * expected_v2)
+                + config.prior_weight * priors[:, :, None]
+            )
+            dead_branch = probed1.died[:, :, None] | probed2.died
+            q2 = np.where(dead_branch, DEAD_SCORE + config.prior_weight * priors[:, :, None], q2)
+            q1 = q2.max(axis=2)
 
-        probed2 = pool.probe2(candidates, candidates2)
-        expected_v2 = _bag_expected_values(
-            network, probed2.observations, device, use_bf16, fill_held_from_bag=True
-        )
-        r2 = _step_reward(probed2.score_gain, probed2.fruit_count, reward)
-        q2 = (
-            r1[:, :, None]
-            + reward.discount * (r2 + reward.discount * expected_v2)
-            + config.prior_weight * priors[:, :, None]
-        )
-        dead_branch = probed1.died[:, :, None] | probed2.died
-        q2 = np.where(dead_branch, DEAD_SCORE + config.prior_weight * priors[:, :, None], q2)
-        q1 = q2.max(axis=2)
-        best_idx = q1.argmax(axis=1)
-        return candidates[np.arange(games), best_idx]
+        targets = _q_to_policy_targets(candidates, q1, columns, target_temperature)
+        if sample_temperature > 0:
+            sample_probs = _q_to_policy_targets(candidates, q1, columns, sample_temperature)
+            actions = np.array(
+                [generator.choice(columns, p=row) for row in sample_probs], dtype=np.int64
+            )
+        else:
+            best_idx = q1.argmax(axis=1)
+            actions = candidates[np.arange(len(candidates)), best_idx]
+        return actions, targets
+
+    return choose_with_targets
+
+
+def search_policy(
+    pool: EnvPool,
+    network: PolicyValueNet,
+    device: torch.device,
+    config: SearchConfig = SearchConfig(),
+) -> Policy:
+    """1-ply or 2-ply policy-pruned physics lookahead scored by the trained value head."""
+    choose_with_targets = search_policy_with_targets(pool, network, device, config)
+
+    def choose(observations: np.ndarray) -> np.ndarray:
+        return choose_with_targets(observations)[0]
 
     return choose
