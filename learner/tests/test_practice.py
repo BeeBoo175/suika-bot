@@ -4,6 +4,7 @@ import torch
 
 from suika_learner.env_pool import EnvPool
 from suika_learner.expert_data import ExpertData, ObservationLayout
+from suika_learner.live_view import LiveView
 from suika_learner.log import Log
 from suika_learner.model import PolicyValueNet
 from suika_learner.ppo import PpoConfig, anchor_weight, explained_variance, update
@@ -112,3 +113,31 @@ def test_post_warmup_update_reports_and_uses_decayed_anchor_pull():
     )
     assert stats["learnsPolicy"]
     assert stats["anchorWeight"] == pytest.approx(0.15)
+
+
+def test_live_view_streams_rollout_frames_and_telemetry(tmp_path):
+    torch.manual_seed(0)
+    network = PolicyValueNet(LAYOUT).eval()
+    rollout = Rollout(
+        observations=torch.zeros(10, 2, LAYOUT.observation_size),
+        actions=torch.zeros(10, 2, dtype=torch.long),
+        log_probs=torch.zeros(10, 2),
+        values=torch.ones(10, 2),
+        rewards=torch.full((10, 2), 0.01),
+        dones=torch.zeros(10, 2, dtype=torch.bool),
+        last_values=torch.ones(2),
+    )
+    view = LiveView(tmp_path, "unit-run", mirror_spectator=False)
+    stats = {
+        "explainedVariance": 0.75,
+        "entropy": 2.0,
+        "anchorWeight": 0.5,
+        "anchor": 0.02,
+        "value": 0.01,
+    }
+    view.record_round(1, 2.0, 60.0, 1_000_000.0, 120.0, stats, rollout, network, RewardConfig())
+    state_file = tmp_path / "live_state.js"
+    assert state_file.exists()
+    content = state_file.read_text(encoding="utf-8")
+    assert "LIVE Worker #1" in content
+    assert '"round": 1' in content
