@@ -474,7 +474,7 @@ def _arguments() -> argparse.Namespace:
     )
     parser.add_argument("--max-drops", type=int, default=1000)
     parser.add_argument("--workers", type=int, default=None)
-    parser.add_argument("--games", type=int, default=4, help="parallel games per worker")
+    parser.add_argument("--games", type=int, default=8, help="parallel games per worker")
     parser.add_argument("--seed", type=int, default=0)
     return parser.parse_args()
 

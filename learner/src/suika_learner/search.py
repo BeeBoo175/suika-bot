@@ -36,8 +36,13 @@ def _bag_expected_values(
     device: torch.device,
     use_bf16: bool,
     fill_held_from_bag: bool = False,
+    dead_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Computes E_{fruit ~ bag}[V(s')] for [..., obs_size] without peeking at future RNG."""
+    """Computes E_{fruit ~ bag}[V(s')] for [..., obs_size] without peeking at future RNG.
+
+    Skips GPU evaluation for dead leaves and zero-weight bag entries (bit-identical math, ~2x less
+    GPU inference work).
+    """
     leading_shape = probe_obs.shape[:-1]
     obs_size = probe_obs.shape[-1]
     count = int(np.prod(leading_shape))
@@ -54,6 +59,13 @@ def _bag_expected_values(
     # When the bag is empty it refills with equal counts before the next draw.
     weights = np.where(bag_totals > 0, bags / np.maximum(bag_totals, 1.0), 1.0 / bag_types)
 
+    alive = np.ones((count, 1), dtype=bool)
+    if dead_mask is not None:
+        alive = ~dead_mask.reshape(count, 1)
+    active = alive & (weights > 0)
+    if not active.any():
+        return np.zeros(leading_shape, dtype=np.float32)
+
     expanded = np.repeat(flat[:, None, :], bag_types, axis=1)
     for fruit_offset in range(bag_types):
         target_idx = held_idx if fill_held_from_bag else next_idx
@@ -66,11 +78,15 @@ def _bag_expected_values(
             mode_next = rem.argmax(axis=1) + 1
             expanded[:, fruit_offset, next_idx] = mode_next.astype(np.float32)
 
-    rows = torch.from_numpy(expanded.reshape(-1, obs_size)).to(device, non_blocking=True)
+    active_flat = active.reshape(-1)
+    active_obs = expanded.reshape(-1, obs_size)[active_flat]
+    rows = torch.from_numpy(active_obs).to(device, non_blocking=True)
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-        values = network(rows)[1].float().cpu().numpy()
-    values = values.reshape(count, bag_types)
-    expected = (values * weights).sum(axis=1)
+        active_vals = network(rows)[1].float().cpu().numpy()
+
+    values = np.zeros(count * bag_types, dtype=np.float32)
+    values[active_flat] = active_vals
+    expected = (values.reshape(count, bag_types) * weights).sum(axis=1)
     return expected.reshape(leading_shape)
 
 
@@ -127,7 +143,9 @@ def search_policy_with_targets(
         r1 = _step_reward(probed1.score_gain, probed1.fruit_count, reward)
 
         if ply2_k <= 0:
-            expected_v = _bag_expected_values(network, probed1.observations, device, use_bf16)
+            expected_v = _bag_expected_values(
+                network, probed1.observations, device, use_bf16, dead_mask=probed1.died
+            )
             q1 = r1 + reward.discount * expected_v + config.prior_weight * priors
             q1 = np.where(probed1.died, DEAD_SCORE + config.prior_weight * priors, q1)
         else:
@@ -141,8 +159,14 @@ def search_policy_with_targets(
             candidates2 = top_cols2.cpu().numpy().reshape(games, k1, ply2_k)
 
             probed2 = pool.probe2(candidates, candidates2)
+            dead_branch = probed1.died[:, :, None] | probed2.died
             expected_v2 = _bag_expected_values(
-                network, probed2.observations, device, use_bf16, fill_held_from_bag=True
+                network,
+                probed2.observations,
+                device,
+                use_bf16,
+                fill_held_from_bag=True,
+                dead_mask=dead_branch,
             )
             r2 = _step_reward(probed2.score_gain, probed2.fruit_count, reward)
             q2 = (
@@ -150,7 +174,6 @@ def search_policy_with_targets(
                 + reward.discount * (r2 + reward.discount * expected_v2)
                 + config.prior_weight * priors[:, :, None]
             )
-            dead_branch = probed1.died[:, :, None] | probed2.died
             q2 = np.where(dead_branch, DEAD_SCORE + config.prior_weight * priors[:, :, None], q2)
             q1 = q2.max(axis=2)
 

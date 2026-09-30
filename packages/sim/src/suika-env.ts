@@ -13,6 +13,8 @@ export const OBSERVATION_SIZE = MAX_FRUITS * FRUIT_FIELDS + 2 + BAG_TYPES;
 const CALM_LINEAR_LIMIT = 0.02;
 const CALM_ANGULAR_LIMIT = 4;
 const CALM_QUIET_STEPS = 30;
+/** Lookahead probes stop slightly sooner once calm (0.2s still) to skip redundant idle physics ticks. */
+const PROBE_QUIET_STEPS = 12;
 const CALM_MAX_STEPS = 600;
 
 /** A board to start from: fruit at rest at these positions. */
@@ -85,10 +87,10 @@ export function nearestColumn(type: number, x: number, columns: number): number 
  * Steps the game until the pile has gone quiet, as the live overlay waits before each drop, so
  * training sees the same settled boards the overlay will.
  */
-export function stepUntilCalm(game: RealGame): number {
+export function stepUntilCalm(game: RealGame, quietSteps = CALM_QUIET_STEPS): number {
   let quiet = 0;
   let steps = 0;
-  for (; steps < CALM_MAX_STEPS && quiet < CALM_QUIET_STEPS && !game.isDead; steps++) {
+  for (; steps < CALM_MAX_STEPS && quiet < quietSteps && !game.isDead; steps++) {
     game.step();
     quiet = game.isCalm(CALM_LINEAR_LIMIT, CALM_ANGULAR_LIMIT) ? quiet + 1 : 0;
   }
@@ -182,7 +184,7 @@ export class SuikaEnv {
       const sim = new RealGame(settledRest);
       try {
         sim.drop(this.held, dropXs[column]!);
-        stepUntilCalm(sim);
+        stepUntilCalm(sim, PROBE_QUIET_STEPS);
         const after = sim.snapshot();
         this.ply1Cache.set(column, {
           rest: sim.isDead ? null : atRest(after),
@@ -230,7 +232,7 @@ export class SuikaEnv {
         const sim1 = new RealGame(settledRest);
         try {
           sim1.drop(this.held, dropXs1[branch.col1]!);
-          stepUntilCalm(sim1);
+          stepUntilCalm(sim1, PROBE_QUIET_STEPS);
           dead1 = sim1.isDead;
           if (!dead1) {
             after1Rest = atRest(sim1.snapshot());
@@ -258,7 +260,7 @@ export class SuikaEnv {
         const sim2 = new RealGame(after1Rest);
         try {
           sim2.drop(this.next, dropXs2[col2]!);
-          stepUntilCalm(sim2);
+          stepUntilCalm(sim2, PROBE_QUIET_STEPS);
           const after2 = sim2.snapshot();
           branchResults.push({
             observation: encodeObservation(after2, FruitType.Cherry, FruitType.Cherry, bagRemaining),
