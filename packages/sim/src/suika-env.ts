@@ -13,8 +13,6 @@ export const OBSERVATION_SIZE = MAX_FRUITS * FRUIT_FIELDS + 2 + BAG_TYPES;
 const CALM_LINEAR_LIMIT = 0.02;
 const CALM_ANGULAR_LIMIT = 4;
 const CALM_QUIET_STEPS = 30;
-/** Lookahead probes stop after 20 calm ticks (0.33s still) to preserve slow-roll accuracy. */
-const PROBE_QUIET_STEPS = 20;
 const CALM_MAX_STEPS = 600;
 
 /** A board to start from: fruit at rest at these positions. */
@@ -184,7 +182,7 @@ export class SuikaEnv {
       const sim = new RealGame(settledRest);
       try {
         sim.drop(this.held, dropXs[column]!);
-        stepUntilCalm(sim, PROBE_QUIET_STEPS);
+        stepUntilCalm(sim);
         const after = sim.snapshot();
         this.ply1Cache.set(column, {
           rest: sim.isDead ? null : atRest(after),
@@ -232,7 +230,7 @@ export class SuikaEnv {
         const sim1 = new RealGame(settledRest);
         try {
           sim1.drop(this.held, dropXs1[branch.col1]!);
-          stepUntilCalm(sim1, PROBE_QUIET_STEPS);
+          stepUntilCalm(sim1);
           dead1 = sim1.isDead;
           if (!dead1) {
             after1Rest = atRest(sim1.snapshot());
@@ -260,7 +258,7 @@ export class SuikaEnv {
         const sim2 = new RealGame(after1Rest);
         try {
           sim2.drop(this.next, dropXs2[col2]!);
-          stepUntilCalm(sim2, PROBE_QUIET_STEPS);
+          stepUntilCalm(sim2);
           const after2 = sim2.snapshot();
           branchResults.push({
             observation: encodeObservation(after2, FruitType.Cherry, FruitType.Cherry, bagRemaining),

@@ -54,14 +54,14 @@ MIRROR_AXIS_X = 0.5 * (LEFT_WALL_INNER_X + RIGHT_WALL_INNER_X)
 
 @dataclass(frozen=True)
 class DistillConfig:
-    epochs: int = 4
+    epochs: int = 2
     batch_size: int = 1024
-    learning_rate: float = 1e-4
-    min_learning_rate: float = 2e-5
+    learning_rate: float = 3e-5
+    min_learning_rate: float = 1e-5
     weight_decay: float = 1e-4
     value_weight: float = 0.35
-    kl_weight: float = 0.15
-    entropy_weight: float = 0.03
+    kl_weight: float = 0.25
+    entropy_weight: float = 0.01
     td_lambda: float = 0.85
     max_grad_norm: float = 1.0
     validation_share: float = 0.1
@@ -158,18 +158,11 @@ class ReplayBuffer:
         if len(self._chunks) > self.max_iterations:
             self._chunks = self._chunks[-self.max_iterations :]
 
-    def merged(
-        self, max_fruits: int, fruit_fields: int
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def merged(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         obs = np.concatenate([c.observations for c in self._chunks], axis=0)
         probs = np.concatenate([c.target_probs for c in self._chunks], axis=0)
         rets = np.concatenate([c.returns for c in self._chunks], axis=0)
-        m_obs, m_probs = mirror_batch(obs, probs, max_fruits, fruit_fields)
-        return (
-            np.concatenate([obs, m_obs], axis=0),
-            np.concatenate([probs, m_probs], axis=0),
-            np.concatenate([rets, rets], axis=0),
-        )
+        return obs, probs, rets
 
 
 STREAM_CHUNK_STEPS = 32
@@ -201,7 +194,7 @@ def generate_self_play(
         network,
         device,
         search_cfg,
-        target_temperature=0.10,
+        target_temperature=0.05,
         sample_temperature=sample_temp,
         rng=rng,
     )
@@ -361,15 +354,34 @@ def distill_network(
     candidate = copy.deepcopy(champion).to(device)
     champion.eval()
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    rng = np.random.default_rng(seed)
-    order = rng.permutation(len(observations))
-    val_count = max(1, int(len(order) * config.validation_share))
-    val_idx = order[:val_count]
-    train_idx = order[val_count:] if len(order) > val_count else order
+    # Hold out a contiguous tail slice of games before mirroring so neither adjacent frames
+    # nor horizontal reflections leak across train and validation.
+    total = len(observations)
+    val_count = max(1, int(total * config.validation_share))
+    split = total - val_count if total > val_count else total
+    train_obs, train_probs, train_rets = (
+        observations[:split],
+        target_probs[:split],
+        returns[:split],
+    )
+    val_obs, val_probs, val_rets = (
+        observations[split:] if split < total else observations,
+        target_probs[split:] if split < total else target_probs,
+        returns[split:] if split < total else returns,
+    )
+    m_obs, m_probs = mirror_batch(
+        train_obs, train_probs, champion.layout.max_fruits, champion.layout.fruit_fields
+    )
+    train_obs = np.concatenate([train_obs, m_obs], axis=0)
+    train_probs = np.concatenate([train_probs, m_probs], axis=0)
+    train_rets = np.concatenate([train_rets, train_rets], axis=0)
 
-    obs_t = torch.from_numpy(observations)
-    probs_t = torch.from_numpy(target_probs)
-    rets_t = torch.from_numpy(returns)
+    train_obs_t = torch.from_numpy(train_obs)
+    train_probs_t = torch.from_numpy(train_probs)
+    train_rets_t = torch.from_numpy(train_rets)
+    val_obs_t = torch.from_numpy(val_obs)
+    val_probs_t = torch.from_numpy(val_probs)
+    val_rets_t = torch.from_numpy(val_rets)
 
     optimizer = torch.optim.AdamW(
         candidate.parameters(), lr=config.learning_rate, weight_decay=config.weight_decay
@@ -378,15 +390,15 @@ def distill_network(
         optimizer, T_max=max(1, config.epochs), eta_min=config.min_learning_rate
     )
 
-    train_idx_t = torch.from_numpy(train_idx)
+    gen = torch.Generator().manual_seed(seed)
     for _ in range(config.epochs):
         candidate.train()
-        perm = train_idx_t[torch.randperm(len(train_idx_t))]
+        perm = torch.randperm(len(train_obs_t), generator=gen)
         for start in range(0, len(perm), config.batch_size):
             batch_idx = perm[start : start + config.batch_size]
-            bx = obs_t[batch_idx].to(device, non_blocking=True)
-            bp = probs_t[batch_idx].to(device, non_blocking=True)
-            br = rets_t[batch_idx].to(device, non_blocking=True)
+            bx = train_obs_t[batch_idx].to(device, non_blocking=True)
+            bp = train_probs_t[batch_idx].to(device, non_blocking=True)
+            br = train_rets_t[batch_idx].to(device, non_blocking=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 logits, values = candidate(bx)
                 if config.kl_weight > 0.0:
@@ -421,32 +433,28 @@ def distill_network(
     candidate.eval()
     val_preds: list[torch.Tensor] = []
     val_logits: list[torch.Tensor] = []
-    val_idx_t = torch.from_numpy(val_idx)
     with torch.no_grad():
-        for start in range(0, len(val_idx_t), config.batch_size):
-            batch_idx = val_idx_t[start : start + config.batch_size]
-            bx = obs_t[batch_idx].to(device, non_blocking=True)
+        for start in range(0, len(val_obs_t), config.batch_size):
+            bx = val_obs_t[start : start + config.batch_size].to(device, non_blocking=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                 logits, values = candidate(bx)
             val_logits.append(logits.float().cpu())
             val_preds.append(values.float().cpu())
     all_v_logits = torch.cat(val_logits, dim=0)
     all_v_preds = torch.cat(val_preds, dim=0)
-    val_targets_p = probs_t[val_idx_t]
-    val_targets_r = rets_t[val_idx_t]
     val_policy_acc = float(
-        (all_v_logits.argmax(dim=-1) == val_targets_p.argmax(dim=-1)).float().mean()
+        (all_v_logits.argmax(dim=-1) == val_probs_t.argmax(dim=-1)).float().mean()
     )
     val_log_p = torch.log_softmax(all_v_logits, dim=-1)
     val_policy_entropy = float(-(val_log_p.exp() * val_log_p).sum(dim=-1).mean().item())
-    val_value_r2 = explained_variance(all_v_preds, val_targets_r)
-    val_value_mse = float(nn.functional.mse_loss(all_v_preds, val_targets_r).item())
+    val_value_r2 = explained_variance(all_v_preds, val_rets_t)
+    val_value_mse = float(nn.functional.mse_loss(all_v_preds, val_rets_t).item())
     return candidate, {
         "valPolicyAcc": val_policy_acc,
         "valPolicyEntropy": val_policy_entropy,
         "valValueR2": val_value_r2,
         "valValueMse": val_value_mse,
-        "samples": len(observations),
+        "samples": len(train_obs),
     }
 
 
@@ -483,7 +491,7 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument(
         "--replay-window", type=int, default=2, help="iterations kept in replay buffer"
     )
-    parser.add_argument("--epochs", type=int, default=4, help="distillation epochs per iteration")
+    parser.add_argument("--epochs", type=int, default=2, help="distillation epochs per iteration")
     parser.add_argument(
         "--arena-empty", type=int, default=64, help="unseen empty-board arena seeds"
     )
@@ -499,7 +507,7 @@ def _arguments() -> argparse.Namespace:
     )
     parser.add_argument("--max-drops", type=int, default=1000)
     parser.add_argument("--workers", type=int, default=None)
-    parser.add_argument("--games", type=int, default=8, help="parallel games per worker")
+    parser.add_argument("--games", type=int, default=6, help="parallel games per worker")
     parser.add_argument("--seed", type=int, default=0)
     return parser.parse_args()
 
@@ -584,12 +592,11 @@ def _run_alphazero(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 stop_reason = "stop signal"
                 break
             replay.add(sp_data)
-            all_obs, all_probs, all_rets = replay.merged(
-                champion.layout.max_fruits, champion.layout.fruit_fields
-            )
+            all_obs, all_probs, all_rets = replay.merged()
             log.info(
                 SOURCE,
-                f"iteration {iteration}: distilling candidate on {len(all_obs):,} mirrored samples",
+                f"iteration {iteration}: distilling candidate on {len(all_obs):,} frames "
+                f"(2x mirrored for train)",
             )
             candidate, d_stats = distill_network(
                 champion,

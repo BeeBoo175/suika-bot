@@ -67,7 +67,7 @@ def test_distill_network_fits_policy_targets_and_returns():
     champion = PolicyValueNet(LAYOUT)
     n = 128
     obs = np.zeros((n, LAYOUT.observation_size), dtype=np.float32)
-    obs[:, 0:3] = (1.0, 0.15, 0.38)
+    obs[:, 0:3] = (1.0, 0.08, 0.38)
     obs[:, 192] = 1.0
     obs[:, 193] = 2.0
     probs = np.zeros((n, LAYOUT.columns), dtype=np.float32)
