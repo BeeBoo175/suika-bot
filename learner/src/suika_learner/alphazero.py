@@ -29,6 +29,7 @@ from suika_learner.env_pool import REPO_ROOT, EnvPool
 from suika_learner.expert_data import DEFAULT_COLUMNS, default_dataset, load
 from suika_learner.hardware import configure_torch_runtime, plan_resources
 from suika_learner.imitation import default_model
+from suika_learner.live_view import WATCHED_SLOTS, LiveView
 from suika_learner.log import Log
 from suika_learner.model import (
     LEFT_WALL_INNER_X,
@@ -40,7 +41,7 @@ from suika_learner.model import (
 )
 from suika_learner.play_check import describe, paired_interval, play
 from suika_learner.ppo import explained_variance
-from suika_learner.practice import BEST_FILE, LOG_FILE, StopRequest
+from suika_learner.practice import BEST_FILE, LOG_FILE, StopRequest, summarise
 from suika_learner.rollout import RewardConfig
 from suika_learner.search import SearchConfig, search_policy, search_policy_with_targets
 from suika_learner.starts import StartSampler, fixed_late_starts
@@ -132,6 +133,9 @@ class ReplayBuffer:
         )
 
 
+STREAM_CHUNK_STEPS = 32
+
+
 def generate_self_play(
     pool: EnvPool,
     network: PolicyValueNet,
@@ -144,6 +148,12 @@ def generate_self_play(
     sample_temp: float,
     log: Log,
     stop: StopRequest,
+    live_view: LiveView | None = None,
+    iteration: int = 1,
+    run_started: float = 0.0,
+    chunk_counter: list[int] | None = None,
+    last_critic_r2: float = 0.95,
+    last_value_mse: float = 0.01,
 ) -> tuple[SelfPlayData, int]:
     """Plays `num_games` complete games with 2-ply search and collects training trajectories."""
     rng = np.random.default_rng(seed_start)
@@ -176,6 +186,14 @@ def generate_self_play(
     ep_counts: list[list[int]] = [[] for _ in range(pool.size)]
     ep_scores = np.zeros(pool.size, dtype=np.float64)
 
+    watched = min(WATCHED_SLOTS, pool.size)
+    chunk_obs: list[np.ndarray] = []
+    chunk_act: list[np.ndarray] = []
+    chunk_prob: list[np.ndarray] = []
+    chunk_gain: list[np.ndarray] = []
+    chunk_done: list[np.ndarray] = []
+    chunk_started = time.monotonic()
+
     all_obs: list[np.ndarray] = []
     all_probs: list[np.ndarray] = []
     all_returns: list[np.ndarray] = []
@@ -187,6 +205,47 @@ def generate_self_play(
     while len(ep_drops) < num_games and not stop.requested:
         actions, target_probs = choose(observations)
         batch = pool.step(actions)
+        done = batch.died | (batch.drops >= max_drops)
+
+        if live_view is not None:
+            chunk_obs.append(observations[:watched].copy())
+            chunk_act.append(actions[:watched].copy())
+            chunk_prob.append(target_probs[:watched].copy())
+            chunk_gain.append(batch.score_gain[:watched].copy())
+            chunk_done.append(done[:watched].copy())
+            if len(chunk_obs) >= STREAM_CHUNK_STEPS:
+                chunk_dt = max(time.monotonic() - chunk_started, 1e-4)
+                chunk_rate = (STREAM_CHUNK_STEPS * pool.size) / chunk_dt * 3600.0
+                if chunk_counter is not None:
+                    chunk_counter[0] += 1
+                    cid = chunk_counter[0]
+                else:
+                    cid = 1
+                med = float(np.median(ep_drops)) if ep_drops else 0.0
+                live_view.record_search_chunk(
+                    chunk_id=cid,
+                    iteration=iteration,
+                    elapsed_seconds=time.monotonic() - (run_started or started),
+                    rate=chunk_rate,
+                    median_drops=med,
+                    obs_chunk=np.stack(chunk_obs, axis=0),
+                    act_chunk=np.stack(chunk_act, axis=0),
+                    prob_chunk=np.stack(chunk_prob, axis=0),
+                    gain_chunk=np.stack(chunk_gain, axis=0),
+                    done_chunk=np.stack(chunk_done, axis=0),
+                    network=network,
+                    device=device,
+                    label=f"AZ Iter {iteration} ({len(ep_drops)}/{num_games} games, 2-ply)",
+                    critic_r2=last_critic_r2,
+                    value_mse=last_value_mse,
+                )
+                chunk_obs.clear()
+                chunk_act.clear()
+                chunk_prob.clear()
+                chunk_gain.clear()
+                chunk_done.clear()
+                chunk_started = time.monotonic()
+
         for g in range(pool.size):
             ep_obs[g].append(observations[g].copy())
             ep_probs[g].append(target_probs[g])
@@ -195,7 +254,6 @@ def generate_self_play(
             ep_scores[g] += float(batch.score_gain[g])
 
         observations = batch.observations
-        done = batch.died | (batch.drops >= max_drops)
         ended = np.flatnonzero(done).tolist()
         for g in ended:
             if len(ep_drops) < num_games:
@@ -411,11 +469,17 @@ def _run_alphazero(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
         arena_starts = dict(zip(arena_seeds[args.arena_empty :], boards, strict=True))
 
     replay = ReplayBuffer(max_iterations=args.replay_window)
+    live_view = LiveView(run_dir, args.run, patience=args.patience, eval_every=1)
     stop = StopRequest()
     next_seed = args.seed * 100_000 + 1
     no_gain_streak = 0
     champion_arena = None
     stop_reason = "iteration limit"
+    run_started = time.monotonic()
+    chunk_counter = [0]
+    last_critic_r2 = 0.95
+    last_value_mse = 0.01
+    last_iteration = 0
 
     with EnvPool(workers, args.games, champion.layout.columns, log) as pool:
         log.info(SOURCE, f"benchmarking initial champion on {len(arena_seeds)} arena seeds")
@@ -424,8 +488,10 @@ def _run_alphazero(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
             pool, champ_policy, arena_seeds, args.max_drops, Log(echo=False), arena_starts
         )
         log.info(SOURCE, describe("champion (iter 0)", champion_arena))
+        live_view.record_evaluation(0, summarise(champion_arena, args.arena_empty), True, 0)
 
         for iteration in range(1, args.iterations + 1):
+            last_iteration = iteration
             if stop.requested:
                 stop_reason = "stop signal"
                 break
@@ -442,6 +508,12 @@ def _run_alphazero(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 args.sample_temp,
                 log,
                 stop,
+                live_view=live_view,
+                iteration=iteration,
+                run_started=run_started,
+                chunk_counter=chunk_counter,
+                last_critic_r2=last_critic_r2,
+                last_value_mse=last_value_mse,
             )
             if stop.requested or len(sp_data.observations) == 0:
                 stop_reason = "stop signal"
@@ -463,6 +535,8 @@ def _run_alphazero(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 distill_cfg,
                 seed=args.seed + iteration,
             )
+            last_critic_r2 = d_stats["valValueR2"]
+            last_value_mse = d_stats["valValueMse"]
             log.info(
                 SOURCE,
                 f"iteration {iteration}: distill val policy acc {d_stats['valPolicyAcc']:.3f}, "
@@ -502,10 +576,17 @@ def _run_alphazero(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 )
             else:
                 no_gain_streak += 1
-                if no_gain_streak >= args.patience:
-                    stop_reason = f"no improvement for {no_gain_streak} iteration(s)"
-                    break
+            live_view.record_evaluation(
+                iteration,
+                summarise(cand_arena, args.arena_empty),
+                promoted,
+                no_gain_streak,
+            )
+            if not promoted and no_gain_streak >= args.patience:
+                stop_reason = f"no improvement for {no_gain_streak} iteration(s)"
+                break
 
+    live_view.record_stop(stop_reason, last_iteration)
     log.info(
         SOURCE,
         f"stopped ({stop_reason}); champion saved in {run_dir / BEST_FILE}",

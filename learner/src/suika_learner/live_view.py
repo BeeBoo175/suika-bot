@@ -228,6 +228,94 @@ class LiveView:
         self._flush(status, f"Final Round {round_number}")
 
     @torch.no_grad()
+    def record_search_chunk(
+        self,
+        chunk_id: int,
+        iteration: int,
+        elapsed_seconds: float,
+        rate: float,
+        median_drops: float,
+        obs_chunk: np.ndarray,
+        act_chunk: np.ndarray,
+        prob_chunk: np.ndarray,
+        gain_chunk: np.ndarray,
+        done_chunk: np.ndarray,
+        network: PolicyValueNet,
+        device: torch.device,
+        label: str,
+        critic_r2: float = 0.95,
+        value_mse: float = 0.01,
+    ) -> None:
+        """Streams a 2-ply AlphaZero self-play chunk [T, W, ...] into the live dashboard."""
+        steps, total_games, obs_size = obs_chunk.shape
+        watched = min(WATCHED_SLOTS, total_games)
+        obs_slice = obs_chunk[:, :watched]
+        network.eval()
+        rows = torch.from_numpy(obs_slice.reshape(-1, obs_size)).to(device)
+        val_np = network(rows)[1].float().reshape(steps, watched).cpu().numpy()
+
+        slots_out: list[dict] = []
+        for slot in range(watched):
+            drops = self.slot_drops.get(slot, 0)
+            score = self.slot_scores.get(slot, 0.0)
+            ep_num = self.slot_episodes.get(slot, 1)
+            frames: list[dict] = []
+            for step_idx in range(steps):
+                fruits, held, nxt = _decode_row(obs_slice[step_idx, slot])
+                died = bool(done_chunk[step_idx, slot])
+                gain = int(round(float(gain_chunk[step_idx, slot]))) if not died else 0
+                drops += 1
+                score += gain
+                step_probs = [round(float(p), 3) for p in prob_chunk[step_idx, slot]]
+                if len(step_probs) < 32:
+                    step_probs = step_probs + [0.0] * (32 - len(step_probs))
+                frames.append({
+                    "step": drops,
+                    "ep": ep_num,
+                    "fruits": fruits,
+                    "held": held,
+                    "next": nxt,
+                    "action": int(act_chunk[step_idx, slot]),
+                    "probs": step_probs[:32],
+                    "value": round(float(val_np[step_idx, slot]), 2),
+                    "gain": gain,
+                    "score": int(score),
+                    "died": died,
+                })
+                if died:
+                    drops = 0
+                    score = 0.0
+                    ep_num += 1
+            self.slot_drops[slot] = drops
+            self.slot_scores[slot] = score
+            self.slot_episodes[slot] = ep_num
+            slots_out.append({
+                "slot": slot,
+                "title": f"AZ Worker #{slot + 1}",
+                "frames": frames,
+            })
+
+        self.latest_slots = slots_out
+        self.round_steps = steps
+        self.rounds.append({
+            "round": chunk_id,
+            "elapsedMin": round(elapsed_seconds / 60.0, 2),
+            "targetMin": 60.0,
+            "percent": 0.0,
+            "runEta": f"Iter {iteration}",
+            "rate": round(rate),
+            "medianDrops": round(float(median_drops), 1),
+            "critic": round(float(critic_r2), 3),
+            "entropy": 0.0,
+            "anchor": 0.0,
+            "gap": 0.0,
+            "valueLoss": round(float(value_mse), 5),
+        })
+        if len(self.rounds) > MAX_ROUND_HISTORY:
+            self.rounds = self.rounds[-MAX_ROUND_HISTORY:]
+        self._flush("Running AlphaZero Search", label)
+
+    @torch.no_grad()
     def _extract_parallel_slots(
         self,
         rollout: Rollout,
