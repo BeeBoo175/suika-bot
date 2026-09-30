@@ -36,6 +36,12 @@ export interface ProbeResult {
   readonly fruitCount: number;
 }
 
+/** One ply-1 column paired with its ply-2 follow-up candidate columns for the known next fruit. */
+export interface Probe2Branch {
+  readonly col1: number;
+  readonly col2s: readonly number[];
+}
+
 /**
  * The one observation layout, for practice games and recorded expert games alike: fruit slots
  * sorted bottom first, then the held and next fruit, then how many of each small fruit (cherry
@@ -185,6 +191,74 @@ export class SuikaEnv {
       }
     }
     return results;
+  }
+
+  /**
+   * Non-destructive 2-ply lookahead: for each ply-1 column `col1` (held fruit), simulates every
+   * ply-2 follow-up column in `col2s` (known next fruit). Dead ply-1 branches short-circuit.
+   */
+  probe2(branches: readonly Probe2Branch[]): ProbeResult[][] {
+    const game = this.requireGame();
+    if (game.isDead) {
+      throw new Error("the game is over; reset before probing");
+    }
+    const snapshot = game.snapshot();
+    const dropXs1 = sampleDropColumns(this.held, this.columns);
+    const dropXs2 = sampleDropColumns(this.next, this.columns);
+    const bagRemaining = this.queue!.remaining();
+    const settledRest = atRest(snapshot);
+    const emptyObs = new Array<number>(OBSERVATION_SIZE).fill(0);
+    const out: ProbeResult[][] = [];
+
+    for (const branch of branches) {
+      this.checkColumn(branch.col1);
+      const sim1 = new RealGame(settledRest);
+      let after1Rest: ReturnType<typeof atRest> | null = null;
+      let dead1 = false;
+      try {
+        sim1.drop(this.held, dropXs1[branch.col1]!);
+        stepUntilCalm(sim1);
+        dead1 = sim1.isDead;
+        if (!dead1) {
+          after1Rest = atRest(sim1.snapshot());
+        }
+      } finally {
+        sim1.dispose();
+      }
+
+      if (dead1 || !after1Rest) {
+        out.push(
+          branch.col2s.map(() => ({
+            observation: emptyObs,
+            scoreGain: 0,
+            died: true,
+            fruitCount: MAX_FRUITS,
+          })),
+        );
+        continue;
+      }
+
+      const branchResults: ProbeResult[] = [];
+      for (const col2 of branch.col2s) {
+        this.checkColumn(col2);
+        const sim2 = new RealGame(after1Rest);
+        try {
+          sim2.drop(this.next, dropXs2[col2]!);
+          stepUntilCalm(sim2);
+          const after2 = sim2.snapshot();
+          branchResults.push({
+            observation: encodeObservation(after2, FruitType.Cherry, FruitType.Cherry, bagRemaining),
+            scoreGain: sim2.score,
+            died: sim2.isDead,
+            fruitCount: after2.length,
+          });
+        } finally {
+          sim2.dispose();
+        }
+      }
+      out.push(branchResults);
+    }
+    return out;
   }
 
   /** The current board, held and next fruit and bag, encoded by `encodeObservation`. */

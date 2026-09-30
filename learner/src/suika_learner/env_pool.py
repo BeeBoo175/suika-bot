@@ -71,6 +71,16 @@ class ProbeBatch:
     fruit_count: np.ndarray  # [games, K] int
 
 
+@dataclass(frozen=True)
+class Probe2Batch:
+    """Non-destructive 2-ply lookahead results for K1 x K2 candidate column pairs per game."""
+
+    observations: np.ndarray  # [games, K1, K2, observation_size] float32
+    score_gain: np.ndarray  # [games, K1, K2] float32
+    died: np.ndarray  # [games, K1, K2] bool
+    fruit_count: np.ndarray  # [games, K1, K2] int
+
+
 def _layout(ready: dict) -> Layout:
     return Layout(
         games=ready["games"],
@@ -304,6 +314,51 @@ class EnvPool:
             [[r["fruitCount"] for r in game_res] for game_res in results], dtype=np.int64
         )
         return ProbeBatch(
+            observations=obs,
+            score_gain=score_gain,
+            died=died,
+            fruit_count=fruit_count,
+        )
+
+    def probe2(self, col1: np.ndarray, col2: np.ndarray) -> Probe2Batch:
+        """Non-destructively simulates K1 ply-1 columns x K2 ply-2 columns per game."""
+        c1 = np.asarray(col1, dtype=np.int64)
+        c2 = np.asarray(col2, dtype=np.int64)
+        if c1.ndim != 2 or c1.shape[0] != self.size or c1.shape[1] < 1:
+            raise ValueError(f"probe2 col1 needs shape ({self.size}, K1), got {c1.shape}")
+        if c2.ndim != 3 or c2.shape[:2] != c1.shape or c2.shape[2] < 1:
+            raise ValueError(f"probe2 col2 needs shape ({c1.shape}, K2), got {c2.shape}")
+        if c1.min() < 0 or c1.max() >= self.layout.columns:
+            raise ValueError(f"col1 must lie in 0..{self.layout.columns - 1}")
+        if c2.min() < 0 or c2.max() >= self.layout.columns:
+            raise ValueError(f"col2 must lie in 0..{self.layout.columns - 1}")
+        gpw = self.games_per_worker
+        for w_idx, worker in enumerate(self._workers):
+            start = w_idx * gpw
+            branches = [
+                [
+                    {"col1": int(c1[g, k1]), "col2s": c2[g, k1].tolist()}
+                    for k1 in range(c1.shape[1])
+                ]
+                for g in range(start, start + gpw)
+            ]
+            worker.send({"op": "probe2", "branches": branches})
+        answers = _answers(self._workers)
+        obs = np.asarray(
+            [game_obs for answer in answers for game_obs in answer["observations"]],
+            dtype=np.float32,
+        )
+        results = [game_res for answer in answers for game_res in answer["results"]]
+        score_gain = np.asarray(
+            [[[r["scoreGain"] for r in b] for b in g] for g in results], dtype=np.float32
+        )
+        died = np.asarray(
+            [[[r["died"] for r in b] for b in g] for g in results], dtype=bool
+        )
+        fruit_count = np.asarray(
+            [[[r["fruitCount"] for r in b] for b in g] for g in results], dtype=np.int64
+        )
+        return Probe2Batch(
             observations=obs,
             score_gain=score_gain,
             died=died,

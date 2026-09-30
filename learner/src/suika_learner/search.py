@@ -25,6 +25,7 @@ DEAD_SCORE = -1e6
 @dataclass(frozen=True)
 class SearchConfig:
     top_k: int = 8
+    ply2_top_k: int = 0
     prior_weight: float = 0.02
     reward: RewardConfig = RewardConfig()
 
@@ -34,16 +35,20 @@ def _bag_expected_values(
     probe_obs: np.ndarray,
     device: torch.device,
     use_bf16: bool,
+    fill_held_from_bag: bool = False,
 ) -> np.ndarray:
-    """Computes E_{next ~ bag}[V(s', next)] for [G, K, obs_size] without peeking at future RNG."""
-    games, top_k, obs_size = probe_obs.shape
+    """Computes E_{fruit ~ bag}[V(s')] for [..., obs_size] without peeking at future RNG."""
+    leading_shape = probe_obs.shape[:-1]
+    obs_size = probe_obs.shape[-1]
+    count = int(np.prod(leading_shape))
     layout = network.layout
     tail = layout.max_fruits * layout.fruit_fields
+    held_idx = tail
     next_idx = tail + 1
     bag_start = tail + 2
     bag_types = layout.bag_types
 
-    flat = probe_obs.reshape(games * top_k, obs_size)
+    flat = probe_obs.reshape(count, obs_size)
     bags = flat[:, bag_start : bag_start + bag_types]
     bag_totals = bags.sum(axis=1, keepdims=True)
     # When the bag is empty it refills with equal counts before the next draw.
@@ -51,16 +56,29 @@ def _bag_expected_values(
 
     expanded = np.repeat(flat[:, None, :], bag_types, axis=1)
     for fruit_offset in range(bag_types):
-        expanded[:, fruit_offset, next_idx] = float(fruit_offset + 1)
+        target_idx = held_idx if fill_held_from_bag else next_idx
+        expanded[:, fruit_offset, target_idx] = float(fruit_offset + 1)
         has_fruit = expanded[:, fruit_offset, bag_start + fruit_offset] > 0
         expanded[has_fruit, fruit_offset, bag_start + fruit_offset] -= 1.0
+        if fill_held_from_bag:
+            # Set `next` to the most likely remaining fruit type in the post-draw bag.
+            rem = expanded[:, fruit_offset, bag_start : bag_start + bag_types]
+            mode_next = rem.argmax(axis=1) + 1
+            expanded[:, fruit_offset, next_idx] = mode_next.astype(np.float32)
 
     rows = torch.from_numpy(expanded.reshape(-1, obs_size)).to(device, non_blocking=True)
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
         values = network(rows)[1].float().cpu().numpy()
-    values = values.reshape(games * top_k, bag_types)
+    values = values.reshape(count, bag_types)
     expected = (values * weights).sum(axis=1)
-    return expected.reshape(games, top_k)
+    return expected.reshape(leading_shape)
+
+
+def _step_reward(
+    score_gain: np.ndarray, fruit_count: np.ndarray, reward: RewardConfig
+) -> np.ndarray:
+    clutter = np.maximum(fruit_count - reward.clutter_threshold, 0) * reward.clutter_penalty
+    return (1.0 + reward.score_weight * score_gain - clutter) * reward.reward_scale
 
 
 def search_policy(
@@ -69,8 +87,9 @@ def search_policy(
     device: torch.device,
     config: SearchConfig = SearchConfig(),
 ) -> Policy:
-    """1-ply policy-pruned physics lookahead scored by the trained value head."""
+    """1-ply or 2-ply policy-pruned physics lookahead scored by the trained value head."""
     top_k = min(max(config.top_k, 1), network.layout.columns)
+    ply2_k = min(max(config.ply2_top_k, 0), network.layout.columns)
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     reward = config.reward
 
@@ -85,17 +104,40 @@ def search_policy(
         candidates = top_cols.cpu().numpy()
         priors = top_log_probs.cpu().numpy()
 
-        probed = pool.probe(candidates)
-        expected_v = _bag_expected_values(network, probed.observations, device, use_bf16)
+        probed1 = pool.probe(candidates)
+        r1 = _step_reward(probed1.score_gain, probed1.fruit_count, reward)
 
-        clutter = np.maximum(probed.fruit_count - reward.clutter_threshold, 0) * (
-            reward.clutter_penalty
+        if ply2_k <= 0:
+            expected_v = _bag_expected_values(network, probed1.observations, device, use_bf16)
+            q_values = r1 + reward.discount * expected_v + config.prior_weight * priors
+            q_values = np.where(probed1.died, DEAD_SCORE + config.prior_weight * priors, q_values)
+            best_idx = q_values.argmax(axis=1)
+            return candidates[np.arange(len(candidates)), best_idx]
+
+        # Ply 2: use policy head on every settled ply-1 board to pick top-K2 follow-ups for `next`.
+        games, k1, obs_size = probed1.observations.shape
+        ply1_rows = torch.from_numpy(probed1.observations.reshape(games * k1, obs_size)).to(
+            device, non_blocking=True
         )
-        immediate = (1.0 + reward.score_weight * probed.score_gain - clutter) * reward.reward_scale
-        q_values = immediate + reward.discount * expected_v + config.prior_weight * priors
-        q_values = np.where(probed.died, DEAD_SCORE + config.prior_weight * priors, q_values)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            logits2, _ = network(ply1_rows)
+        top_cols2 = torch.topk(logits2.float(), k=ply2_k, dim=-1).indices
+        candidates2 = top_cols2.cpu().numpy().reshape(games, k1, ply2_k)
 
-        best_idx = q_values.argmax(axis=1)
-        return candidates[np.arange(len(candidates)), best_idx]
+        probed2 = pool.probe2(candidates, candidates2)
+        expected_v2 = _bag_expected_values(
+            network, probed2.observations, device, use_bf16, fill_held_from_bag=True
+        )
+        r2 = _step_reward(probed2.score_gain, probed2.fruit_count, reward)
+        q2 = (
+            r1[:, :, None]
+            + reward.discount * (r2 + reward.discount * expected_v2)
+            + config.prior_weight * priors[:, :, None]
+        )
+        dead_branch = probed1.died[:, :, None] | probed2.died
+        q2 = np.where(dead_branch, DEAD_SCORE + config.prior_weight * priors[:, :, None], q2)
+        q1 = q2.max(axis=2)
+        best_idx = q1.argmax(axis=1)
+        return candidates[np.arange(games), best_idx]
 
     return choose

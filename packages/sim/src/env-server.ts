@@ -1,6 +1,14 @@
 import { ReplayBoards } from "./replay-boards";
 import { BAG_TYPES } from "./fruit-queue";
-import { FRUIT_FIELDS, MAX_FRUITS, OBSERVATION_SIZE, StartBoard, StepResult, SuikaEnv } from "./suika-env";
+import {
+  FRUIT_FIELDS,
+  MAX_FRUITS,
+  OBSERVATION_SIZE,
+  Probe2Branch,
+  StartBoard,
+  StepResult,
+  SuikaEnv,
+} from "./suika-env";
 
 /**
  * The request protocol between the Python learner and one Node worker process, one JSON object
@@ -34,7 +42,12 @@ export interface ProbeRequest {
   readonly candidates: readonly (readonly number[])[];
 }
 
-export type EnvRequest = ResetRequest | StepRequest | ProbeRequest;
+export interface Probe2Request {
+  readonly op: "probe2";
+  readonly branches: readonly (readonly Probe2Branch[])[];
+}
+
+export type EnvRequest = ResetRequest | StepRequest | ProbeRequest | Probe2Request;
 
 export type EnvResponse =
   | { readonly observations: number[][]; readonly over: boolean[] }
@@ -42,6 +55,10 @@ export type EnvResponse =
   | {
       readonly observations: number[][][];
       readonly results: { readonly scoreGain: number; readonly died: boolean; readonly fruitCount: number }[][];
+    }
+  | {
+      readonly observations: number[][][][];
+      readonly results: { readonly scoreGain: number; readonly died: boolean; readonly fruitCount: number }[][][];
     }
   | { readonly error: string };
 
@@ -89,6 +106,9 @@ export class EnvServer {
       }
       if (request.op === "probe") {
         return this.probe(request);
+      }
+      if (request.op === "probe2") {
+        return this.probe2(request);
       }
       return { error: `unknown op ${JSON.stringify((request as { op?: unknown }).op)}` };
     } catch (error) {
@@ -145,6 +165,29 @@ export class EnvServer {
       observations: perGame.map((items) => items.map((item) => item.observation)),
       results: perGame.map((items) =>
         items.map(({ scoreGain, died, fruitCount }) => ({ scoreGain, died, fruitCount })),
+      ),
+    };
+  }
+
+  private probe2(request: Probe2Request): EnvResponse {
+    if (request.branches.length !== this.envs.length) {
+      throw new Error(
+        `probe2 needs one branch list per game (${this.envs.length}), got ${request.branches.length}`,
+      );
+    }
+    const over = this.envs.flatMap((env, index) => (env.isOver ? [index] : []));
+    if (over.length > 0) {
+      throw new Error(`games ${over.join(", ")} are over; reset them before probing`);
+    }
+    const perGame = this.envs.map((env, i) => env.probe2(request.branches[i]!));
+    return {
+      observations: perGame.map((branches) =>
+        branches.map((items) => items.map((item) => item.observation)),
+      ),
+      results: perGame.map((branches) =>
+        branches.map((items) =>
+          items.map(({ scoreGain, died, fruitCount }) => ({ scoreGain, died, fruitCount })),
+        ),
       ),
     };
   }

@@ -147,7 +147,13 @@ def main() -> None:
         "--search-top-k",
         type=int,
         default=0,
-        help="if > 0, run 1-ply policy+value physics lookahead over the top-K policy columns",
+        help="if > 0, run policy+value physics lookahead over the top-K ply-1 policy columns",
+    )
+    parser.add_argument(
+        "--search-ply2-k",
+        type=int,
+        default=0,
+        help="if > 0 with --search-top-k, expand top-K2 ply-2 follow-ups for the known next fruit",
     )
     parser.add_argument(
         "--prior-weight",
@@ -173,9 +179,18 @@ def main() -> None:
                 pool,
                 network,
                 device,
-                SearchConfig(top_k=args.search_top_k, prior_weight=args.prior_weight),
+                SearchConfig(
+                    top_k=args.search_top_k,
+                    ply2_top_k=args.search_ply2_k,
+                    prior_weight=args.prior_weight,
+                ),
             )
-            player_label = f"{args.model.name} (1-ply top-{args.search_top_k})"
+            depth_tag = (
+                f"2-ply {args.search_top_k}x{args.search_ply2_k}"
+                if args.search_ply2_k > 0
+                else f"1-ply top-{args.search_top_k}"
+            )
+            player_label = f"{args.model.name} ({depth_tag})"
         else:
             player_policy = greedy_policy(network, device)
             player_label = args.model.name

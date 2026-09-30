@@ -40,3 +40,27 @@ def test_search_policy_chooses_valid_columns():
         actions = policy(obs)
         assert actions.shape == (2,)
         assert np.all((actions >= 0) & (actions < 8))
+
+
+def test_two_ply_probe_and_search_policy_are_non_destructive():
+    torch.manual_seed(0)
+    network = PolicyValueNet(LAYOUT).eval()
+    with EnvPool(workers=1, games_per_worker=2, columns=8, log=Log(echo=False)) as pool:
+        obs = pool.reset([0, 1], [201, 202])
+        probed2 = pool.probe2(
+            np.array([[0, 4], [1, 5]], dtype=np.int64),
+            np.array([[[1, 2], [3, 4]], [[2, 3], [4, 5]]], dtype=np.int64),
+        )
+        assert probed2.observations.shape == (2, 2, 2, LAYOUT.observation_size)
+        assert not np.any(probed2.died)
+
+        policy2 = search_policy(
+            pool, network, torch.device("cpu"), SearchConfig(top_k=3, ply2_top_k=2)
+        )
+        actions = policy2(obs)
+        assert actions.shape == (2,)
+        assert np.all((actions >= 0) & (actions < 8))
+
+        # Game state was never mutated by either probe2 or search_policy.
+        stepped = pool.step(actions)
+        assert np.all(stepped.drops == 1)
