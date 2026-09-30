@@ -54,12 +54,13 @@ MIRROR_AXIS_X = 0.5 * (LEFT_WALL_INNER_X + RIGHT_WALL_INNER_X)
 
 @dataclass(frozen=True)
 class DistillConfig:
-    epochs: int = 8
+    epochs: int = 4
     batch_size: int = 1024
-    learning_rate: float = 3e-4
-    min_learning_rate: float = 3e-5
+    learning_rate: float = 1e-4
+    min_learning_rate: float = 2e-5
     weight_decay: float = 1e-4
-    value_weight: float = 1.0
+    value_weight: float = 0.35
+    td_lambda: float = 0.85
     max_grad_norm: float = 1.0
     validation_share: float = 0.1
 
@@ -92,6 +93,42 @@ def compute_discounted_returns(
             step_r = (1.0 + reward.score_weight * score_gains[idx] - clutter) * reward.reward_scale
         running = step_r + reward.discount * running
         returns[idx] = running
+    return returns
+
+
+def compute_lambda_returns(
+    score_gains: list[float],
+    fruit_counts: list[int],
+    values: np.ndarray,
+    died_at_end: bool,
+    reward: RewardConfig,
+    td_lambda: float = 0.85,
+) -> np.ndarray:
+    """Computes low-variance TD(lambda) return targets using the champion critic's value estimates.
+
+    Reduces single-game RNG fruit-sequence variance compared to pure Monte Carlo returns so the
+    value head stays calibrated while adapting to deeper 2-ply search boards.
+    """
+    length = len(score_gains)
+    returns = np.zeros(length, dtype=np.float32)
+    next_g = 0.0
+    for idx in reversed(range(length)):
+        is_fatal = died_at_end and idx == length - 1
+        if is_fatal:
+            step_r = -reward.death_penalty * reward.reward_scale
+            next_g = step_r
+        else:
+            clutter = max(fruit_counts[idx] - reward.clutter_threshold, 0) * reward.clutter_penalty
+            step_r = (1.0 + reward.score_weight * score_gains[idx] - clutter) * reward.reward_scale
+            if idx == length - 1:
+                next_v = 0.0 if died_at_end else float(values[idx])
+                next_g = step_r + reward.discount * next_v
+            else:
+                next_v = float(values[idx + 1])
+                next_g = step_r + reward.discount * (
+                    (1.0 - td_lambda) * next_v + td_lambda * next_g
+                )
+        returns[idx] = next_g
     return returns
 
 
@@ -257,10 +294,13 @@ def generate_self_play(
         ended = np.flatnonzero(done).tolist()
         for g in ended:
             if len(ep_drops) < num_games:
-                rets = compute_discounted_returns(
-                    ep_gains[g], ep_counts[g], bool(batch.died[g]), search_cfg.reward
+                obs_arr = np.asarray(ep_obs[g], dtype=np.float32)
+                with torch.no_grad():
+                    ep_vals = network(torch.from_numpy(obs_arr).to(device))[1].float().cpu().numpy()
+                rets = compute_lambda_returns(
+                    ep_gains[g], ep_counts[g], ep_vals, bool(batch.died[g]), search_cfg.reward
                 )
-                all_obs.append(np.asarray(ep_obs[g], dtype=np.float32))
+                all_obs.append(obs_arr)
                 all_probs.append(np.asarray(ep_probs[g], dtype=np.float32))
                 all_returns.append(rets)
                 ep_drops.append(int(batch.drops[g]))
@@ -418,7 +458,7 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument(
         "--replay-window", type=int, default=2, help="iterations kept in replay buffer"
     )
-    parser.add_argument("--epochs", type=int, default=8, help="distillation epochs per iteration")
+    parser.add_argument("--epochs", type=int, default=4, help="distillation epochs per iteration")
     parser.add_argument(
         "--arena-empty", type=int, default=64, help="unseen empty-board arena seeds"
     )

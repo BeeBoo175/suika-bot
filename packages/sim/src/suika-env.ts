@@ -105,6 +105,7 @@ export class SuikaEnv {
   private held = FruitType.Cherry;
   private next = FruitType.Cherry;
   private drops = 0;
+  private ply1Cache = new Map<number, { rest: ReturnType<typeof atRest> | null; dead: boolean }>();
 
   constructor(readonly columns: number) {
     if (!Number.isInteger(columns) || columns < 2) {
@@ -114,6 +115,7 @@ export class SuikaEnv {
 
   /** Starts a new game with this seed's fruit, from an empty container or from `start`. */
   reset(seed: number, start: StartBoard | null = null): number[] {
+    this.ply1Cache.clear();
     this.game?.dispose();
     this.game = new RealGame(start ? atRest(start) : []);
     if (start) {
@@ -145,6 +147,7 @@ export class SuikaEnv {
     if (game.isDead) {
       throw new Error("the game is over; reset before stepping again");
     }
+    this.ply1Cache.clear();
     const before = game.score;
     game.drop(this.held, sampleDropColumns(this.held, this.columns)[column]!);
     stepUntilCalm(game);
@@ -173,6 +176,7 @@ export class SuikaEnv {
     const bagRemaining = this.queue!.remaining();
     const settledRest = atRest(snapshot);
     const results: ProbeResult[] = [];
+    this.ply1Cache.clear();
     for (const column of candidates) {
       this.checkColumn(column);
       const sim = new RealGame(settledRest);
@@ -180,6 +184,10 @@ export class SuikaEnv {
         sim.drop(this.held, dropXs[column]!);
         stepUntilCalm(sim);
         const after = sim.snapshot();
+        this.ply1Cache.set(column, {
+          rest: sim.isDead ? null : atRest(after),
+          dead: sim.isDead,
+        });
         results.push({
           observation: encodeObservation(after, this.next, FruitType.Cherry, bagRemaining),
           scoreGain: sim.score,
@@ -212,18 +220,24 @@ export class SuikaEnv {
 
     for (const branch of branches) {
       this.checkColumn(branch.col1);
-      const sim1 = new RealGame(settledRest);
+      const cached = this.ply1Cache.get(branch.col1);
       let after1Rest: ReturnType<typeof atRest> | null = null;
       let dead1 = false;
-      try {
-        sim1.drop(this.held, dropXs1[branch.col1]!);
-        stepUntilCalm(sim1);
-        dead1 = sim1.isDead;
-        if (!dead1) {
-          after1Rest = atRest(sim1.snapshot());
+      if (cached) {
+        after1Rest = cached.rest;
+        dead1 = cached.dead;
+      } else {
+        const sim1 = new RealGame(settledRest);
+        try {
+          sim1.drop(this.held, dropXs1[branch.col1]!);
+          stepUntilCalm(sim1);
+          dead1 = sim1.isDead;
+          if (!dead1) {
+            after1Rest = atRest(sim1.snapshot());
+          }
+        } finally {
+          sim1.dispose();
         }
-      } finally {
-        sim1.dispose();
       }
 
       if (dead1 || !after1Rest) {

@@ -8,6 +8,7 @@ from suika_learner.alphazero import (
     MIRROR_AXIS_X,
     DistillConfig,
     compute_discounted_returns,
+    compute_lambda_returns,
     distill_network,
     mirror_batch,
     should_promote,
@@ -30,6 +31,22 @@ def test_discounted_returns_apply_death_penalty_and_discount():
     assert returns[2] == pytest.approx(-0.2)
     assert returns[1] == pytest.approx(0.1 + 0.5 * (-0.2))
     assert returns[0] == pytest.approx(0.1 + 0.5 * returns[1])
+
+
+def test_lambda_returns_bootstrap_from_critic_and_match_mc_at_one():
+    reward = RewardConfig(discount=0.5, score_weight=0.0, death_penalty=2.0, reward_scale=0.1)
+    mc = compute_discounted_returns([0.0, 0.0, 0.0], [1, 2, 3], died_at_end=True, reward=reward)
+    vals = np.array([1.0, 1.0, 1.0], dtype=np.float32)
+    td1 = compute_lambda_returns(
+        [0.0, 0.0, 0.0], [1, 2, 3], vals, died_at_end=True, reward=reward, td_lambda=1.0
+    )
+    np.testing.assert_allclose(td1, mc, atol=1e-6)
+    td0 = compute_lambda_returns(
+        [0.0, 0.0, 0.0], [1, 2, 3], vals, died_at_end=True, reward=reward, td_lambda=0.0
+    )
+    # At lambda=0: step 1 bootstraps from V[2]=1.0 instead of the fatal return -0.2.
+    assert td0[1] == pytest.approx(0.1 + 0.5 * 1.0)
+    assert td0[2] == pytest.approx(-0.2)
 
 
 def test_mirror_batch_flips_fruit_x_and_reverses_policy_columns():
