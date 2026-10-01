@@ -1,4 +1,4 @@
-"""Tests for off-policy Afterstate Value TD-Learning and grandmaster transition extraction."""
+"""Tests for off-policy multi-step Afterstate IQL-TD learning and grandmaster transitions."""
 
 import copy
 
@@ -9,6 +9,7 @@ import torch
 from suika_learner.afterstate import (
     TdConfig,
     TransitionBuffer,
+    expectile_loss,
     extract_grandmaster_transitions,
     td_update_steps,
 )
@@ -25,7 +26,6 @@ def _dummy_expert_data() -> ExpertData:
     # 2 games: game 0 has 3 drops (Cherry+Cherry -> Strawberry on drop 0), game 1 has 2 drops.
     obs = np.zeros((5, LAYOUT.observation_size), dtype=np.float32)
     tail = LAYOUT.max_fruits * LAYOUT.fruit_fields
-    # Drop 0: Cherry on board, held Cherry -> after drop 0, Strawberry (tier 2) on board (+1 pt).
     obs[0, 0:3] = (1.0, 0.15, 0.38)
     obs[0, tail] = 1.0
     obs[1, 0:3] = (2.0, 0.15, 0.38)
@@ -47,24 +47,35 @@ def _dummy_expert_data() -> ExpertData:
     )
 
 
-def test_extract_grandmaster_transitions_computes_exact_merge_score_and_dones():
-    reward = RewardConfig(score_weight=0.1, death_penalty=2.0, reward_scale=0.01)
-    batch = extract_grandmaster_transitions(_dummy_expert_data(), reward)
-    assert batch.dones.tolist() == [0.0, 0.0, 1.0, 0.0, 1.0]
-    # Drop 0 merged two Cherries into a Strawberry (+1 pt) -> (1 + 0.1*1) * 0.01 = 0.011
-    assert batch.rewards[0] == pytest.approx(0.011)
-    # Terminal drops get -death_penalty * reward_scale = -0.02
-    assert batch.rewards[2] == pytest.approx(-0.02)
-    assert batch.rewards[4] == pytest.approx(-0.02)
-    assert batch.target_probs[0, 2] == 1.0
+def test_extract_grandmaster_transitions_computes_exact_nstep_returns():
+    reward = RewardConfig(discount=0.5, score_weight=0.1, death_penalty=2.0, reward_scale=0.01)
+    # 1-step check
+    b1 = extract_grandmaster_transitions(_dummy_expert_data(), reward, n_step=1)
+    assert b1.gamma_n.tolist() == pytest.approx([0.5, 0.5, 0.0, 0.5, 0.0])
+    assert b1.returns_n[0] == pytest.approx(0.011)
+    assert b1.returns_n[2] == pytest.approx(-0.02)
+
+    # 2-step check: drop 0 gets r0 + 0.5*r1 and gamma_n = 0.25; drop 1 terminates within 2 steps.
+    b2 = extract_grandmaster_transitions(_dummy_expert_data(), reward, n_step=2)
+    assert b2.gamma_n[0] == pytest.approx(0.25)
+    assert b2.returns_n[0] == pytest.approx(0.011 + 0.5 * 0.01)
+    assert b2.gamma_n[1] == pytest.approx(0.0)
+    assert b2.returns_n[1] == pytest.approx(0.01 + 0.5 * (-0.02))
+
+
+def test_expectile_loss_weights_positive_surprises_more():
+    pos = expectile_loss(torch.tensor([1.0]), expectile=0.7)
+    neg = expectile_loss(torch.tensor([-1.0]), expectile=0.7)
+    assert pos.item() == pytest.approx(0.7)
+    assert neg.item() == pytest.approx(0.3)
 
 
 def test_transition_buffer_wraps_and_td_update_moves_target_via_polyak():
     torch.manual_seed(0)
-    batch = extract_grandmaster_transitions(_dummy_expert_data())
-    gm_buf = TransitionBuffer(10, LAYOUT.observation_size, LAYOUT.columns)
+    batch = extract_grandmaster_transitions(_dummy_expert_data(), n_step=2)
+    gm_buf = TransitionBuffer(10, LAYOUT.observation_size)
     gm_buf.add(batch)
-    sp_buf = TransitionBuffer(4, LAYOUT.observation_size, LAYOUT.columns)
+    sp_buf = TransitionBuffer(4, LAYOUT.observation_size)
     sp_buf.add(batch)
     assert sp_buf.size == 4
 
