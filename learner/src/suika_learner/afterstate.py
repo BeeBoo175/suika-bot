@@ -347,12 +347,7 @@ def _collect_afterstate_steps(
     sample_temp: float,
     next_seed: int,
     rng: np.random.Generator,
-    live_view: LiveView | None = None,
-    round_num: int = 1,
-    run_started: float = 0.0,
-    last_r2: float = 0.98,
-    last_vloss: float = 0.002,
-) -> tuple[TransitionBatch, np.ndarray, int, list[int]]:
+) -> tuple[TransitionBatch, np.ndarray, int, list[int], dict]:
     choose = search_policy_with_targets(
         pool,
         network,
@@ -393,10 +388,9 @@ def _collect_afterstate_steps(
         rew_hist[t] = step_r
         died_hist[t] = batch.died
         done_hist[t] = done
-        if live_view is not None:
-            act_watch.append(actions[:watched].copy())
-            prob_watch.append(probs[:watched].copy())
-            gain_watch.append(batch.score_gain[:watched].copy())
+        act_watch.append(actions[:watched].copy())
+        prob_watch.append(probs[:watched].copy())
+        gain_watch.append(batch.score_gain[:watched].copy())
 
         observations = batch.observations
         ended = np.flatnonzero(done).tolist()
@@ -409,27 +403,16 @@ def _collect_afterstate_steps(
                 ended, seeds, sampler.sample(len(ended)), lambda: sampler.sample(1)[0]
             )
 
-    if live_view is not None:
-        dt = max(time.monotonic() - started, 1e-4)
-        rate = (steps * pool.size) / dt * 3600.0
-        med = float(np.median(ep_drops)) if ep_drops else 0.0
-        live_view.record_search_chunk(
-            chunk_id=round_num,
-            iteration=round_num,
-            elapsed_seconds=time.monotonic() - (run_started or started),
-            rate=rate,
-            median_drops=med,
-            obs_chunk=obs_hist[:, :watched],
-            act_chunk=np.stack(act_watch, axis=0),
-            prob_chunk=np.stack(prob_watch, axis=0),
-            gain_chunk=np.stack(gain_watch, axis=0),
-            done_chunk=done_hist[:, :watched],
-            network=network,
-            device=device,
-            label=f"Afterstate TD R{round_num} (1-ply top-{search_cfg.top_k})",
-            critic_r2=last_r2,
-            value_mse=last_vloss,
-        )
+    dt = max(time.monotonic() - started, 1e-4)
+    watched_chunk = {
+        "rate": (steps * pool.size) / dt * 3600.0,
+        "median_drops": float(np.median(ep_drops)) if ep_drops else 0.0,
+        "obs_chunk": obs_hist[:, :watched],
+        "act_chunk": np.stack(act_watch, axis=0),
+        "prob_chunk": np.stack(prob_watch, axis=0),
+        "gain_chunk": np.stack(gain_watch, axis=0),
+        "done_chunk": done_hist[:, :watched],
+    }
 
     # Convert each game slot's contiguous trajectory segments into exact n-step transitions.
     parts: list[TransitionBatch] = []
@@ -459,6 +442,7 @@ def _collect_afterstate_steps(
         observations,
         next_seed,
         ep_drops,
+        watched_chunk,
     )
 
 
@@ -526,8 +510,6 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
     no_gain = 0
     stop_reason = "round limit"
     run_started = time.monotonic()
-    last_r2 = 0.98
-    last_vloss = 0.002
     last_round = 0
 
     log.info(
@@ -556,7 +538,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 stop_reason = "stop signal"
                 break
             t0 = time.monotonic()
-            sp_batch, observations, next_seed, ep_drops = _collect_afterstate_steps(
+            sp_batch, observations, next_seed, ep_drops, watched_chunk = _collect_afterstate_steps(
                 pool,
                 online,
                 observations,
@@ -569,18 +551,28 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 args.sample_temp,
                 next_seed,
                 rng,
-                live_view=live_view,
-                round_num=r,
-                run_started=run_started,
-                last_r2=last_r2,
-                last_vloss=last_vloss,
             )
             sp_pool.add(sp_batch)
             stats = td_update_steps(
                 online, target, anchor, optimizer, gm_pool, sp_pool, device, td_cfg, rng
             )
-            last_r2 = stats["tdR2"]
-            last_vloss = stats["valueLoss"]
+            live_view.record_search_chunk(
+                chunk_id=r,
+                iteration=r,
+                elapsed_seconds=time.monotonic() - run_started,
+                rate=watched_chunk["rate"],
+                median_drops=watched_chunk["median_drops"],
+                obs_chunk=watched_chunk["obs_chunk"],
+                act_chunk=watched_chunk["act_chunk"],
+                prob_chunk=watched_chunk["prob_chunk"],
+                gain_chunk=watched_chunk["gain_chunk"],
+                done_chunk=watched_chunk["done_chunk"],
+                network=online,
+                device=device,
+                label=f"Afterstate TD R{r} (1-ply top-{search_cfg.top_k})",
+                critic_r2=stats["tdR2"],
+                value_mse=stats["valueLoss"],
+            )
             dt = max(time.monotonic() - t0, 1e-4)
             med = float(np.median(ep_drops)) if ep_drops else 0.0
             log.info(

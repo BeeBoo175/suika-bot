@@ -709,16 +709,16 @@
 
       <div class="chart-block">
         <div class="chart-head">
-          <h2 class="chart-title">Full-Game Survival (48 Empty Seeds)</h2>
+          <h2 class="chart-title">Full-Game Survival</h2>
           <span class="chart-value" id="emptyTrendText">Pending</span>
         </div>
-        <p class="chart-caption">Mean drops survived when starting from an empty container (every 20 rounds).</p>
+        <p class="chart-caption">Mean drops survived when starting from an empty container.</p>
         <div class="chart-stage"><canvas id="emptyCanvas" class="chart-canvas"></canvas></div>
       </div>
 
-      <div class="chart-block">
+      <div class="chart-block" id="lateChartBlock">
         <div class="chart-head">
-          <h2 class="chart-title">Endgame-Drill Survival (96 Late Seeds)</h2>
+          <h2 class="chart-title">Endgame-Drill Survival</h2>
           <span class="chart-value" id="lateTrendText">Pending</span>
         </div>
         <p class="chart-caption">Additional drops survived when starting on a crowded mid- or late-game board.</p>
@@ -1382,7 +1382,12 @@ function updateTelemetry() {
       `Need >${targetToBeat.toFixed(1)} (+2%) · Auto-stop in ${remainingEvals} evals`;
 
     document.getElementById('emptyTrendText').textContent = `Peak ${bestEmpty.toFixed(1)} · Latest ${lastE.empty.toFixed(1)}`;
-    document.getElementById('lateTrendText').textContent = `Peak ${bestLate.toFixed(1)} · Latest ${lastE.late.toFixed(1)}`;
+    const hasLate = evals.some(e => e.late > 0);
+    const lateBlock = document.getElementById('lateChartBlock');
+    if (lateBlock) lateBlock.style.display = hasLate ? '' : 'none';
+    document.getElementById('lateTrendText').textContent = hasLate
+      ? `Peak ${bestLate.toFixed(1)} · Latest ${lastE.late.toFixed(1)}`
+      : 'Not evaluated';
   }
 
   renderTrendCharts();
