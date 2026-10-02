@@ -99,6 +99,37 @@ def test_column_aligned_head_distinguishes_fruit_positions_across_columns():
     assert torch.isfinite(logits).all() and torch.isfinite(values).all()
 
 
+def test_column_interaction_head_runs_and_reloads(tmp_path):
+    torch.manual_seed(0)
+    config = NetworkConfig(
+        width=32,
+        layers=2,
+        heads=4,
+        hidden=64,
+        pairwise=True,
+        edge_values=True,
+        dropout=0.1,
+        column_attn=True,
+    )
+    network = PolicyValueNet(LAYOUT, config).eval()
+    rows = torch.from_numpy(
+        np.stack(
+            [
+                observation([]),
+                observation([(6, 0.05, 0.35), (2, 0.14, 0.39)], held=4, next_fruit=5),
+            ]
+        )
+    )
+    logits, values = network(rows)
+    assert logits.shape == (2, LAYOUT.columns)
+    assert torch.isfinite(logits).all() and torch.isfinite(values).all()
+    path = tmp_path / "pairwise-v3.pt"
+    save_network(network, path)
+    reloaded = load_network(path, torch.device("cpu"))
+    assert reloaded.config.column_attn is True
+    torch.testing.assert_close(reloaded(rows)[0], logits)
+
+
 def test_mirroring_flips_occupied_fruit_and_columns_only():
     rows = np.stack([observation([(4, 0.05, 0.37)])])
     flipped, columns = mirrored(rows, np.array([1]), LAYOUT, AXIS)

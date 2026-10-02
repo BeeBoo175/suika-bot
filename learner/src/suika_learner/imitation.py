@@ -220,6 +220,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--pairwise", action="store_true")
     parser.add_argument("--edge-values", action="store_true")
+    parser.add_argument("--column-attn", action="store_true")
     parser.add_argument("--dropout", type=float, default=0.0)
     parser.add_argument("--label-sigma", type=float, default=0.0)
     parser.add_argument("--quality-weight", action="store_true")
@@ -241,6 +242,7 @@ def main() -> None:
         pairwise=args.pairwise,
         edge_values=args.edge_values,
         dropout=args.dropout,
+        column_attn=args.column_attn,
     )
     network, report = train(
         data,

@@ -65,6 +65,7 @@ FRUIT_RADII: tuple[float, ...] = (
 
 FRUIT_GEOM_FEATURES = 8
 COLUMN_LOCAL_SCALARS = 9
+COLUMN_LOCAL_SCALARS_RICH = 14
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,41 @@ class NetworkConfig:
     pairwise: bool = False
     edge_values: bool = False
     dropout: float = 0.0
+    column_attn: bool = False
+
+
+class ColumnInteractionHead(nn.Module):
+    """Compares all 32 candidate drop columns via local 1D conv + global Pre-LN self-attention."""
+
+    def __init__(self, in_dim: int, width: int, heads: int, dropout: float = 0.0):
+        super().__init__()
+        self.proj_in = nn.Sequential(
+            nn.Linear(in_dim, width),
+            nn.GELU(),
+            nn.Dropout(dropout),
+        )
+        self.local_conv = nn.Conv1d(width, width, kernel_size=5, padding=2)
+        self.norm1 = nn.LayerNorm(width)
+        self.attn = nn.MultiheadAttention(width, heads, dropout=dropout, batch_first=True)
+        self.norm2 = nn.LayerNorm(width)
+        self.ffn = nn.Sequential(
+            nn.Linear(width, 2 * width),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(2 * width, width),
+            nn.Dropout(dropout),
+        )
+        self.out = nn.Linear(width, 1)
+
+    def forward(self, col_input: torch.Tensor) -> torch.Tensor:
+        """col_input [B, C, in_dim] -> column logits [B, C]."""
+        h = self.proj_in(col_input)
+        h = h + nn.functional.gelu(self.local_conv(h.transpose(1, 2)).transpose(1, 2))
+        normed = self.norm1(h)
+        attn_out, _ = self.attn(normed, normed, normed, need_weights=False)
+        h = h + attn_out
+        h = h + self.ffn(self.norm2(h))
+        return self.out(h).squeeze(-1)
 
 
 @dataclass(frozen=True)
@@ -139,11 +175,19 @@ class PolicyValueNet(nn.Module):
             nn.ReLU(),
         )
         self.policy = nn.Linear(config.hidden, layout.columns)
-        self.column_head = nn.Sequential(
-            nn.Linear(config.hidden + 2 * width + COLUMN_LOCAL_SCALARS, width),
-            nn.ReLU(),
-            nn.Linear(width, 1),
-        )
+        if config.column_attn:
+            self.column_head = ColumnInteractionHead(
+                config.hidden + 2 * width + COLUMN_LOCAL_SCALARS_RICH,
+                width,
+                config.heads,
+                dropout=config.dropout,
+            )
+        else:
+            self.column_head = nn.Sequential(
+                nn.Linear(config.hidden + 2 * width + COLUMN_LOCAL_SCALARS, width),
+                nn.ReLU(),
+                nn.Linear(width, 1),
+            )
         self.value = nn.Linear(config.hidden, 1)
 
     def forward(self, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -232,6 +276,9 @@ class PolicyValueNet(nn.Module):
             raw_y,
             fruit_r,
             held_r,
+            types,
+            held,
+            nxt,
             danger_alarm,
             matches_held,
             matches_next,
@@ -248,6 +295,9 @@ class PolicyValueNet(nn.Module):
         raw_y: torch.Tensor,
         fruit_r: torch.Tensor,
         held_r: torch.Tensor,
+        types: torch.Tensor,
+        held: torch.Tensor,
+        nxt: torch.Tensor,
         danger_alarm: torch.Tensor,
         matches_held: torch.Tensor,
         matches_next: torch.Tensor,
@@ -315,24 +365,44 @@ class PolicyValueNet(nn.Module):
         )
         col_pos = steps.unsqueeze(0).expand(len(features), -1)
 
-        scalars = torch.stack(
-            [
-                1.0 - impact_clearance.clamp(-0.5, 1.5),
-                col_danger,
-                col_instant_merge,
-                col_next_merge,
-                col_chain_merge,
-                col_roll_merge,
-                col_roll_chain,
-                sin_theta,
-                col_pos,
-            ],
-            dim=-1,
-        )
+        scalar_list = [
+            1.0 - impact_clearance.clamp(-0.5, 1.5),
+            col_danger,
+            col_instant_merge,
+            col_next_merge,
+            col_chain_merge,
+            col_roll_merge,
+            col_roll_chain,
+            sin_theta,
+            col_pos,
+        ]
+        if self.config.column_attn:
+            held_col = held.unsqueeze(1)
+            smaller_fruit = ((types < held_col) & (present > 0.5)).float()
+            larger_fruit = ((types > held_col) & (present > 0.5)).float()
+            tier_diff = ((types - held_col).float() / 10.0) * present
+            col_hits_floor = 1.0 - has_hit.squeeze(-1)
+            col_buries_smaller = (smaller_fruit.unsqueeze(1) * first_hit_attn).sum(dim=-1)
+            col_lands_larger = (larger_fruit.unsqueeze(1) * first_hit_attn).sum(dim=-1)
+            col_tier_diff = (tier_diff.unsqueeze(1) * first_hit_attn).sum(dim=-1)
+            next_is_chain = (nxt == (held + 1)).float().unsqueeze(1)
+            col_post_merge_combo = col_instant_merge * next_is_chain
+            scalar_list.extend(
+                [
+                    col_hits_floor,
+                    col_buries_smaller,
+                    col_lands_larger,
+                    col_tier_diff,
+                    col_post_merge_combo,
+                ]
+            )
+        scalars = torch.stack(scalar_list, dim=-1)
         expanded_global = features.unsqueeze(1).expand(-1, columns, -1)
         col_input = torch.cat(
             [expanded_global, col_near_encoded, col_surface_encoded, scalars], dim=-1
         )
+        if self.config.column_attn:
+            return self.column_head(col_input)
         return self.column_head(col_input).squeeze(-1)
 
 
