@@ -79,9 +79,9 @@ def build_pairwise_features(
 
 
 class PairwiseAttentionBlock(nn.Module):
-    """Pre-LN multi-head self-attention block with additive per-head pairwise bias."""
+    """Pre-LN multi-head self-attention block with additive per-head pairwise bias and values."""
 
-    def __init__(self, width: int, heads: int):
+    def __init__(self, width: int, heads: int, dropout: float = 0.0):
         super().__init__()
         if width % heads != 0:
             raise ValueError(f"width ({width}) must be divisible by heads ({heads})")
@@ -92,12 +92,16 @@ class PairwiseAttentionBlock(nn.Module):
 
         self.norm1 = nn.LayerNorm(width)
         self.qkv = nn.Linear(width, 3 * width)
+        self.attn_drop = nn.Dropout(dropout)
         self.proj = nn.Linear(width, width)
+        self.resid_drop = nn.Dropout(dropout)
         self.norm2 = nn.LayerNorm(width)
         self.ffn = nn.Sequential(
             nn.Linear(width, 2 * width),
             nn.GELU(),
+            nn.Dropout(dropout),
             nn.Linear(2 * width, width),
+            nn.Dropout(dropout),
         )
 
     def forward(
@@ -105,6 +109,7 @@ class PairwiseAttentionBlock(nn.Module):
         tokens: torch.Tensor,
         attn_bias: torch.Tensor,
         key_padding_mask: torch.Tensor,
+        edge_values: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """tokens [B, L, W], attn_bias [B, H, L, L], key_padding_mask [B, L] (True = masked)."""
         batch, length, _ = tokens.shape
@@ -117,18 +122,30 @@ class PairwiseAttentionBlock(nn.Module):
 
         scores = torch.matmul(q, k.transpose(-2, -1)) * self.scale + attn_bias
         scores = scores.masked_fill(key_padding_mask.unsqueeze(1).unsqueeze(2), -1e4)
-        weights = torch.softmax(scores, dim=-1)
-        out = torch.matmul(weights, v).transpose(1, 2).reshape(batch, length, self.width)
+        weights = self.attn_drop(torch.softmax(scores, dim=-1))
+        out = torch.matmul(weights, v)
+        if edge_values is not None:
+            edge_msg = torch.einsum("bhij,bijd->bhid", weights[:, :, 1:, 1:], edge_values)
+            out = out.clone()
+            out[:, :, 1:, :] = out[:, :, 1:, :] + edge_msg
+        out = out.transpose(1, 2).reshape(batch, length, self.width)
 
-        tokens = tokens + self.proj(out)
+        tokens = tokens + self.resid_drop(self.proj(out))
         tokens = tokens + self.ffn(self.norm2(tokens))
         return tokens
 
 
 class PairwiseBoardEncoder(nn.Module):
-    """Encodes board + active fruits with shared geometric pairwise attention biases."""
+    """Encodes board + active fruits with shared geometric pairwise attention biases and values."""
 
-    def __init__(self, width: int, heads: int, layers: int):
+    def __init__(
+        self,
+        width: int,
+        heads: int,
+        layers: int,
+        dropout: float = 0.0,
+        edge_values: bool = False,
+    ):
         super().__init__()
         self.heads = heads
         self.edge_bias = nn.Sequential(
@@ -136,7 +153,19 @@ class PairwiseBoardEncoder(nn.Module):
             nn.GELU(),
             nn.Linear(2 * heads, heads),
         )
-        self.blocks = nn.ModuleList([PairwiseAttentionBlock(width, heads) for _ in range(layers)])
+        head_dim = width // heads
+        self.edge_value = (
+            nn.Sequential(
+                nn.Linear(PAIRWISE_EDGE_FEATURES, head_dim),
+                nn.GELU(),
+                nn.Linear(head_dim, head_dim),
+            )
+            if edge_values
+            else None
+        )
+        self.blocks = nn.ModuleList(
+            [PairwiseAttentionBlock(width, heads, dropout=dropout) for _ in range(layers)]
+        )
         self.final_norm = nn.LayerNorm(width)
 
     def forward(
@@ -173,6 +202,7 @@ class PairwiseBoardEncoder(nn.Module):
             span_y,
         )
         fruit_bias = self.edge_bias(edge_feats).permute(0, 3, 1, 2)
+        edge_val = self.edge_value(edge_feats) if self.edge_value is not None else None
 
         # Pad attention bias by 1 along both axes for the leading board token.
         attn_bias = fruit_bias.new_zeros(batch, self.heads, 1 + active, 1 + active)
@@ -181,7 +211,7 @@ class PairwiseBoardEncoder(nn.Module):
         tokens = torch.cat([board_token, active_fruits], dim=1)
         padding = torch.cat([torch.zeros_like(active_empty[:, :1]), active_empty], dim=1)
         for block in self.blocks:
-            tokens = block(tokens, attn_bias, padding)
+            tokens = block(tokens, attn_bias, padding, edge_values=edge_val)
         tokens = self.final_norm(tokens)
 
         encoded_board = tokens[:, 0]

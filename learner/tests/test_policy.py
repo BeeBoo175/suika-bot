@@ -4,7 +4,7 @@ import torch
 
 from suika_learner.env_pool import EnvPool
 from suika_learner.expert_data import ExpertData, ObservationLayout, mirrored
-from suika_learner.imitation import split_games
+from suika_learner.imitation import column_policy_loss, split_games
 from suika_learner.log import Log
 from suika_learner.model import NetworkConfig, PolicyValueNet, load_network, save_network
 from suika_learner.play_check import paired_interval, play, random_policy
@@ -63,6 +63,27 @@ def test_pairwise_network_handles_empty_and_populated_boards_and_reloads(tmp_pat
     save_network(network, path)
     reloaded = load_network(path, torch.device("cpu"))
     assert reloaded.config.pairwise is True
+    torch.testing.assert_close(reloaded(rows)[0], logits)
+    torch.testing.assert_close(reloaded(rows)[1], values)
+
+
+def test_pairwise_edge_values_and_soft_column_loss_work_end_to_end(tmp_path):
+    torch.manual_seed(0)
+    config = NetworkConfig(
+        width=32, layers=2, heads=4, hidden=64, pairwise=True, edge_values=True, dropout=0.1
+    )
+    network = PolicyValueNet(LAYOUT, config).eval()
+    rows = torch.from_numpy(
+        np.stack([observation([(6, 0.05, 0.35), (6, 0.24, 0.35), (2, 0.05, 0.39)])])
+    )
+    logits, values = network(rows)
+    soft_loss = column_policy_loss(logits, torch.tensor([3]), label_sigma=0.75)
+    assert torch.isfinite(soft_loss).all() and soft_loss.item() > 0.0
+    path = tmp_path / "pairwise-v2.pt"
+    save_network(network, path)
+    reloaded = load_network(path, torch.device("cpu"))
+    assert reloaded.config.edge_values is True
+    assert reloaded.config.dropout == pytest.approx(0.1)
     torch.testing.assert_close(reloaded(rows)[0], logits)
     torch.testing.assert_close(reloaded(rows)[1], values)
 

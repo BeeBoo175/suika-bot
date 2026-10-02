@@ -74,6 +74,8 @@ class NetworkConfig:
     heads: int = 4
     hidden: int = 256
     pairwise: bool = False
+    edge_values: bool = False
+    dropout: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -113,7 +115,13 @@ class PolicyValueNet(nn.Module):
         )
         self.board_token = nn.Parameter(torch.zeros(1, 1, width))
         if config.pairwise:
-            self.pairwise_encoder = PairwiseBoardEncoder(width, config.heads, config.layers)
+            self.pairwise_encoder = PairwiseBoardEncoder(
+                width,
+                config.heads,
+                config.layers,
+                dropout=config.dropout,
+                edge_values=config.edge_values,
+            )
             self.encoder = None
         else:
             block = nn.TransformerEncoderLayer(

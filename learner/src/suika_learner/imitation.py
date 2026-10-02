@@ -34,7 +34,28 @@ def remaining_drop_targets(data: ExpertData) -> np.ndarray:
     max_drop_by_game = np.zeros(int(data.games.max()) + 1, dtype=np.int64)
     np.maximum.at(max_drop_by_game, data.games, data.drops)
     remaining = max_drop_by_game[data.games] - data.drops
-    return (remaining.astype(np.float32) / VALUE_DROP_SCALE)
+    return remaining.astype(np.float32) / VALUE_DROP_SCALE
+
+
+def game_quality_weights(data: ExpertData, rows: np.ndarray) -> np.ndarray:
+    """Upweights longer grandmaster games smoothly in [0.5, 2.0] based on total game length."""
+    max_drop_by_game = np.zeros(int(data.games.max()) + 1, dtype=np.int64)
+    np.maximum.at(max_drop_by_game, data.games, data.drops)
+    lengths = (max_drop_by_game[data.games[rows]] + 1).astype(np.float32)
+    return np.clip(lengths / 500.0, 0.5, 2.0)
+
+
+def column_policy_loss(
+    logits: torch.Tensor, targets: torch.Tensor, label_sigma: float
+) -> torch.Tensor:
+    """Per-example policy loss: hard CE when label_sigma <= 0, else Gaussian soft targets."""
+    if label_sigma <= 0.0:
+        return nn.functional.cross_entropy(logits, targets, reduction="none")
+    columns = torch.arange(logits.size(-1), device=logits.device, dtype=logits.dtype)
+    dist2 = (columns.unsqueeze(0) - targets.unsqueeze(1).to(logits.dtype)).square()
+    soft = torch.softmax(-0.5 * dist2 / (label_sigma * label_sigma), dim=-1)
+    log_probs = nn.functional.log_softmax(logits, dim=-1)
+    return -(soft * log_probs).sum(dim=-1)
 
 
 def default_model() -> Path:
@@ -99,6 +120,8 @@ def train(
     config: NetworkConfig | None = None,
     train_value: bool = False,
     value_coef: float = 0.5,
+    label_sigma: float = 0.0,
+    quality_weight: bool = False,
 ) -> tuple[PolicyValueNet, dict]:
     config = config or NetworkConfig()
     torch.manual_seed(seed)
@@ -111,9 +134,10 @@ def train(
     )
     train_x = torch.from_numpy(np.concatenate([train_observations, flipped])).to(device)
     train_y = torch.from_numpy(np.concatenate([train_columns, flipped_columns])).to(device)
-    raw_weights = np.where(np.concatenate([train_drops, train_drops]) >= 100, 1.5, 1.0).astype(
-        np.float32
-    )
+    drop_weights = np.where(train_drops >= 100, 1.5, 1.0).astype(np.float32)
+    if quality_weight:
+        drop_weights = drop_weights * game_quality_weights(data, train_rows)
+    raw_weights = np.concatenate([drop_weights, drop_weights])
     train_w = torch.from_numpy(raw_weights).to(device)
     held_x = torch.from_numpy(data.observations[held_rows]).to(device)
     held_y = torch.from_numpy(data.columns[held_rows]).to(device)
@@ -149,7 +173,7 @@ def train(
         for start in range(0, len(order), batch):
             index = order[start : start + batch]
             logits, values = network(train_x[index])
-            per_example = nn.functional.cross_entropy(logits, train_y[index], reduction="none")
+            per_example = column_policy_loss(logits, train_y[index], label_sigma)
             weights = train_w[index]
             policy_loss = (per_example * weights).sum() / weights.sum().clamp(min=1e-5)
             loss = policy_loss
@@ -195,6 +219,10 @@ def main() -> None:
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--pairwise", action="store_true")
+    parser.add_argument("--edge-values", action="store_true")
+    parser.add_argument("--dropout", type=float, default=0.0)
+    parser.add_argument("--label-sigma", type=float, default=0.0)
+    parser.add_argument("--quality-weight", action="store_true")
     parser.add_argument("--width", type=int, default=64)
     parser.add_argument("--layers", type=int, default=2)
     parser.add_argument("--heads", type=int, default=4)
@@ -211,6 +239,8 @@ def main() -> None:
         heads=args.heads,
         hidden=args.hidden,
         pairwise=args.pairwise,
+        edge_values=args.edge_values,
+        dropout=args.dropout,
     )
     network, report = train(
         data,
@@ -222,6 +252,8 @@ def main() -> None:
         config=config,
         train_value=args.train_value,
         value_coef=args.value_coef,
+        label_sigma=args.label_sigma,
+        quality_weight=args.quality_weight,
     )
     output = args.output or default_model()
     save_network(network, output, {"heldOut": report, "seed": args.seed})
