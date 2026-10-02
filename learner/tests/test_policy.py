@@ -6,7 +6,7 @@ from suika_learner.env_pool import EnvPool
 from suika_learner.expert_data import ExpertData, ObservationLayout, mirrored
 from suika_learner.imitation import split_games
 from suika_learner.log import Log
-from suika_learner.model import PolicyValueNet, load_network, save_network
+from suika_learner.model import NetworkConfig, PolicyValueNet, load_network, save_network
 from suika_learner.play_check import paired_interval, play, random_policy
 
 LAYOUT = ObservationLayout(
@@ -41,6 +41,30 @@ def test_saved_network_reloads_with_the_same_answers(tmp_path):
     save_network(network, path)
     reloaded = load_network(path, torch.device("cpu"))
     torch.testing.assert_close(reloaded(rows)[0], network(rows)[0])
+
+
+def test_pairwise_network_handles_empty_and_populated_boards_and_reloads(tmp_path):
+    torch.manual_seed(0)
+    config = NetworkConfig(width=32, layers=2, heads=4, hidden=64, pairwise=True)
+    network = PolicyValueNet(LAYOUT, config).eval()
+    rows = torch.from_numpy(
+        np.stack(
+            [
+                observation([]),
+                observation([(6, 0.05, 0.35), (6, 0.24, 0.35), (2, 0.05, 0.39)]),
+            ]
+        )
+    )
+    logits, values = network(rows)
+    assert logits.shape == (2, LAYOUT.columns)
+    assert values.shape == (2,)
+    assert torch.isfinite(logits).all() and torch.isfinite(values).all()
+    path = tmp_path / "pairwise.pt"
+    save_network(network, path)
+    reloaded = load_network(path, torch.device("cpu"))
+    assert reloaded.config.pairwise is True
+    torch.testing.assert_close(reloaded(rows)[0], logits)
+    torch.testing.assert_close(reloaded(rows)[1], values)
 
 
 def test_column_aligned_head_distinguishes_fruit_positions_across_columns():

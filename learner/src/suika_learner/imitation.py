@@ -25,6 +25,16 @@ SOURCE = "imitate"
 HELD_OUT_SHARE = 0.2
 # A column one either side of the expert's is a near miss: columns are 1/31 of the range apart.
 NEAR_COLUMNS = 1
+BLUNDER_COLUMNS = 5
+VALUE_DROP_SCALE = 200.0
+
+
+def remaining_drop_targets(data: ExpertData) -> np.ndarray:
+    """Normalized remaining drops until game end for each drop in the expert dataset."""
+    max_drop_by_game = np.zeros(int(data.games.max()) + 1, dtype=np.int64)
+    np.maximum.at(max_drop_by_game, data.games, data.drops)
+    remaining = max_drop_by_game[data.games] - data.drops
+    return (remaining.astype(np.float32) / VALUE_DROP_SCALE)
 
 
 def default_model() -> Path:
@@ -41,20 +51,42 @@ def split_games(data: ExpertData, seed: int) -> tuple[np.ndarray, np.ndarray]:
 
 @torch.no_grad()
 def evaluate(
-    network: PolicyValueNet, observations: torch.Tensor, columns: torch.Tensor, batch: int
+    network: PolicyValueNet,
+    observations: torch.Tensor,
+    columns: torch.Tensor,
+    batch: int,
+    value_targets: torch.Tensor | None = None,
 ) -> dict:
     network.eval()
-    hits = near = loss_sum = 0.0
+    hits = near = blunders = err_sum = loss_sum = 0.0
+    preds_all: list[torch.Tensor] = []
     for start in range(0, len(columns), batch):
         rows = observations[start : start + batch]
         target = columns[start : start + batch]
-        logits, _ = network(rows)
+        logits, values = network(rows)
         loss_sum += nn.functional.cross_entropy(logits, target, reduction="sum").item()
         picked = logits.argmax(-1)
-        hits += (picked == target).sum().item()
-        near += ((picked - target).abs() <= NEAR_COLUMNS).sum().item()
+        diff = (picked - target).abs()
+        hits += (diff == 0).sum().item()
+        near += (diff <= NEAR_COLUMNS).sum().item()
+        blunders += (diff >= BLUNDER_COLUMNS).sum().item()
+        err_sum += diff.float().sum().item()
+        if value_targets is not None:
+            preds_all.append(values)
     count = len(columns)
-    return {"loss": loss_sum / count, "accuracy": hits / count, "near": near / count}
+    report = {
+        "loss": loss_sum / count,
+        "accuracy": hits / count,
+        "near": near / count,
+        "blunder": blunders / count,
+        "meanErr": err_sum / count,
+    }
+    if value_targets is not None and preds_all:
+        preds = torch.cat(preds_all)
+        ss_res = (preds - value_targets).square().sum().item()
+        ss_tot = (value_targets - value_targets.mean()).square().sum().clamp(min=1e-6).item()
+        report["valueR2"] = 1.0 - ss_res / ss_tot
+    return report
 
 
 def train(
@@ -64,7 +96,11 @@ def train(
     learning_rate: float,
     seed: int,
     log: Log,
+    config: NetworkConfig | None = None,
+    train_value: bool = False,
+    value_coef: float = 0.5,
 ) -> tuple[PolicyValueNet, dict]:
+    config = config or NetworkConfig()
     torch.manual_seed(seed)
     device = pick_device()
     train_rows, held_rows = split_games(data, seed)
@@ -81,41 +117,69 @@ def train(
     train_w = torch.from_numpy(raw_weights).to(device)
     held_x = torch.from_numpy(data.observations[held_rows]).to(device)
     held_y = torch.from_numpy(data.columns[held_rows]).to(device)
+
+    train_v: torch.Tensor | None = None
+    held_v: torch.Tensor | None = None
+    if train_value:
+        all_targets = remaining_drop_targets(data)
+        train_v_np = all_targets[train_rows]
+        train_v = torch.from_numpy(np.concatenate([train_v_np, train_v_np])).to(device)
+        held_v = torch.from_numpy(all_targets[held_rows]).to(device)
+
     log.info(
         SOURCE,
         f"{len(train_rows)} training examples (doubled by mirroring), {len(held_rows)} held out "
-        f"from {len(np.unique(data.games[held_rows]))} whole games; device {device}",
+        f"from {len(np.unique(data.games[held_rows]))} whole games; device {device}; "
+        f"config {config}",
     )
-    network = PolicyValueNet(data.layout, NetworkConfig()).to(device)
+    network = PolicyValueNet(data.layout, config).to(device)
     optimizer = torch.optim.AdamW(network.parameters(), lr=learning_rate, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(epochs, 1), eta_min=learning_rate * 0.1
     )
     generator = torch.Generator(device=device).manual_seed(seed)
-    report = {}
+    report: dict = {}
+    best_loss = float("inf")
+    best_state: dict[str, torch.Tensor] | None = None
+    best_report: dict = {}
     for epoch in range(1, epochs + 1):
         network.train()
         order = torch.randperm(len(train_y), device=device, generator=generator)
         loss_sum = 0.0
         for start in range(0, len(order), batch):
             index = order[start : start + batch]
-            logits, _ = network(train_x[index])
+            logits, values = network(train_x[index])
             per_example = nn.functional.cross_entropy(logits, train_y[index], reduction="none")
             weights = train_w[index]
-            loss = (per_example * weights).sum() / weights.sum().clamp(min=1e-5)
+            policy_loss = (per_example * weights).sum() / weights.sum().clamp(min=1e-5)
+            loss = policy_loss
+            if train_v is not None:
+                value_loss = nn.functional.smooth_l1_loss(values, train_v[index])
+                loss = policy_loss + value_coef * value_loss
             optimizer.zero_grad()
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(network.parameters(), 2.0)
             optimizer.step()
             loss_sum += loss.item() * len(index)
         scheduler.step()
-        report = evaluate(network, held_x, held_y, batch)
+        report = evaluate(network, held_x, held_y, batch, value_targets=held_v)
         report["trainLoss"] = loss_sum / len(order)
+        if report["loss"] < best_loss:
+            best_loss = report["loss"]
+            best_state = {
+                key: val.detach().cpu().clone() for key, val in network.state_dict().items()
+            }
+            best_report = dict(report)
+        val_note = f", value R2 {report['valueR2']:.3f}" if "valueR2" in report else ""
         log.info(
             SOURCE,
             f"epoch {epoch}/{epochs}: train loss {report['trainLoss']:.3f}, held-out loss "
-            f"{report['loss']:.3f}, exact column {report['accuracy']:.1%}, within one column "
-            f"{report['near']:.1%} (a guess: {1 / data.layout.columns:.1%})",
+            f"{report['loss']:.3f}, exact {report['accuracy']:.1%}, near {report['near']:.1%}, "
+            f"blunder>=5 {report['blunder']:.1%}, meanErr {report['meanErr']:.2f}{val_note}",
         )
+    if best_state is not None:
+        network.load_state_dict(best_state)
+        report = best_report
     return network, report
 
 
@@ -130,11 +194,35 @@ def main() -> None:
     parser.add_argument("--batch", type=int, default=1024)
     parser.add_argument("--learning-rate", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--pairwise", action="store_true")
+    parser.add_argument("--width", type=int, default=64)
+    parser.add_argument("--layers", type=int, default=2)
+    parser.add_argument("--heads", type=int, default=4)
+    parser.add_argument("--hidden", type=int, default=256)
+    parser.add_argument("--train-value", action="store_true")
+    parser.add_argument("--value-coef", type=float, default=0.5)
     parser.add_argument("--log", type=Path, help="also append the log to this file")
     args = parser.parse_args()
     log = Log(args.log)
     data = load(args.dataset or default_dataset(args.columns))
-    network, report = train(data, args.epochs, args.batch, args.learning_rate, args.seed, log)
+    config = NetworkConfig(
+        width=args.width,
+        layers=args.layers,
+        heads=args.heads,
+        hidden=args.hidden,
+        pairwise=args.pairwise,
+    )
+    network, report = train(
+        data,
+        args.epochs,
+        args.batch,
+        args.learning_rate,
+        args.seed,
+        log,
+        config=config,
+        train_value=args.train_value,
+        value_coef=args.value_coef,
+    )
     output = args.output or default_model()
     save_network(network, output, {"heldOut": report, "seed": args.seed})
     log.info(SOURCE, f"saved {output}")

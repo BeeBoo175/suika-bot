@@ -17,6 +17,7 @@ import torch
 from torch import nn
 
 from suika_learner.expert_data import ObservationLayout
+from suika_learner.pairwise_encoder import PairwiseBoardEncoder
 
 # Rows of the fruit-type embeddings: every type id fits, 0 marks an empty slot.
 TYPE_SLOTS = 32
@@ -72,6 +73,7 @@ class NetworkConfig:
     layers: int = 2
     heads: int = 4
     hidden: int = 256
+    pairwise: bool = False
 
 
 @dataclass(frozen=True)
@@ -110,10 +112,15 @@ class PolicyValueNet(nn.Module):
             nn.Linear(width, width),
         )
         self.board_token = nn.Parameter(torch.zeros(1, 1, width))
-        block = nn.TransformerEncoderLayer(
-            width, config.heads, 2 * width, dropout=0.0, batch_first=True
-        )
-        self.encoder = nn.TransformerEncoder(block, config.layers, enable_nested_tensor=False)
+        if config.pairwise:
+            self.pairwise_encoder = PairwiseBoardEncoder(width, config.heads, config.layers)
+            self.encoder = None
+        else:
+            block = nn.TransformerEncoderLayer(
+                width, config.heads, 2 * width, dropout=0.0, batch_first=True
+            )
+            self.encoder = nn.TransformerEncoder(block, config.layers, enable_nested_tensor=False)
+            self.pairwise_encoder = None
         self.held_embedding = nn.Embedding(TYPE_SLOTS, width)
         self.next_embedding = nn.Embedding(TYPE_SLOTS, width)
         self.bag = nn.Linear(layout.bag_types, width)
@@ -170,21 +177,37 @@ class PolicyValueNet(nn.Module):
             dim=-1,
         )
         fruit = (self.type_embedding(types) + self.position(geom)) * present.unsqueeze(-1)
-        tokens = torch.cat([self.board_token.expand(len(rows), -1, -1), fruit], dim=1)
-        padding = torch.cat([torch.zeros_like(empty[:, :1]), empty], dim=1)
-        encoded = self.encoder(tokens, src_key_padding_mask=padding)
+        board_tokens = self.board_token.expand(len(rows), -1, -1)
+        if self.pairwise_encoder is not None:
+            encoded_board, raw_encoded_fruits = self.pairwise_encoder(
+                board_tokens,
+                fruit,
+                raw_x,
+                raw_y,
+                fruit_r,
+                types,
+                empty,
+                CONTAINER_SPAN_X,
+                CONTAINER_SPAN_Y,
+            )
+        else:
+            tokens = torch.cat([board_tokens, fruit], dim=1)
+            padding = torch.cat([torch.zeros_like(empty[:, :1]), empty], dim=1)
+            encoded = self.encoder(tokens, src_key_padding_mask=padding)
+            encoded_board = encoded[:, 0]
+            raw_encoded_fruits = encoded[:, 1:]
 
         present_mask = present.unsqueeze(-1)
-        encoded_fruits = encoded[:, 1:] * present_mask
+        encoded_fruits = raw_encoded_fruits * present_mask
         fruit_mean = encoded_fruits.sum(1) / present_mask.sum(1).clamp(min=1.0)
         has_any = (present_mask.sum(1) > 0).float()
         fruit_max = (
-            encoded[:, 1:].masked_fill(empty.unsqueeze(-1), -1e4).max(dim=1).values * has_any
+            raw_encoded_fruits.masked_fill(empty.unsqueeze(-1), -1e4).max(dim=1).values * has_any
         )
 
         joined = torch.cat(
             [
-                encoded[:, 0],
+                encoded_board,
                 fruit_mean,
                 fruit_max,
                 self.held_embedding(held),
