@@ -25,7 +25,6 @@ import numpy as np
 import torch
 from torch import nn
 
-from suika_learner.alphazero import MIRROR_AXIS_X
 from suika_learner.env_pool import REPO_ROOT, EnvPool
 from suika_learner.expert_data import DEFAULT_COLUMNS, ExpertData, default_dataset, load
 from suika_learner.hardware import configure_torch_runtime, plan_resources
@@ -33,6 +32,8 @@ from suika_learner.imitation import default_model
 from suika_learner.live_view import WATCHED_SLOTS, LiveView
 from suika_learner.log import Log
 from suika_learner.model import (
+    LEFT_WALL_INNER_X,
+    RIGHT_WALL_INNER_X,
     PolicyValueNet,
     load_network,
     pick_device,
@@ -47,6 +48,7 @@ from suika_learner.starts import StartSampler
 
 SOURCE = "afterstate"
 EVAL_FIRST_SEED = 200_000
+MIRROR_AXIS_X = 0.5 * (LEFT_WALL_INNER_X + RIGHT_WALL_INNER_X)
 
 
 def _cumulative_merge_table(size: int = 32) -> np.ndarray:
