@@ -78,6 +78,7 @@ class NetworkConfig:
     edge_values: bool = False
     dropout: float = 0.0
     column_attn: bool = False
+    queue_in_encoder: bool = False
 
 
 class ColumnInteractionHead(nn.Module):
@@ -228,8 +229,13 @@ class PolicyValueNet(nn.Module):
             ],
             dim=-1,
         )
+        held_emb = self.held_embedding(held)
+        next_emb = self.next_embedding(nxt)
+        bag_emb = self.bag(observation.bag)
         fruit = (self.type_embedding(types) + self.position(geom)) * present.unsqueeze(-1)
         board_tokens = self.board_token.expand(len(rows), -1, -1)
+        if self.config.queue_in_encoder:
+            board_tokens = board_tokens + (held_emb + next_emb + bag_emb).unsqueeze(1)
         if self.pairwise_encoder is not None:
             encoded_board, raw_encoded_fruits = self.pairwise_encoder(
                 board_tokens,
@@ -262,9 +268,9 @@ class PolicyValueNet(nn.Module):
                 encoded_board,
                 fruit_mean,
                 fruit_max,
-                self.held_embedding(held),
-                self.next_embedding(nxt),
-                self.bag(observation.bag),
+                held_emb,
+                next_emb,
+                bag_emb,
             ],
             dim=-1,
         )

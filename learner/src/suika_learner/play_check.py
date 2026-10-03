@@ -23,7 +23,13 @@ from suika_learner.env_pool import EnvPool
 from suika_learner.expert_data import DEFAULT_COLUMNS, default_dataset, load
 from suika_learner.imitation import default_model
 from suika_learner.log import Log
-from suika_learner.model import PolicyValueNet, load_network, pick_device
+from suika_learner.model import (
+    LEFT_WALL_INNER_X,
+    RIGHT_WALL_INNER_X,
+    PolicyValueNet,
+    load_network,
+    pick_device,
+)
 from suika_learner.search import SearchConfig, search_policy
 from suika_learner.starts import fixed_late_starts
 
@@ -88,14 +94,30 @@ def play(
     return sorted(records, key=lambda record: record.seed)
 
 
-def greedy_policy(network: PolicyValueNet, device: torch.device) -> Policy:
-    """The network's highest-scoring column every drop."""
+def greedy_policy(
+    network: PolicyValueNet, device: torch.device, mirror_tta: bool = False
+) -> Policy:
+    """The network's highest-scoring column every drop, optionally mirror-averaged (TTA)."""
+    layout = network.layout
+    mirror_sum_x = LEFT_WALL_INNER_X + RIGHT_WALL_INNER_X
 
     @torch.no_grad()
     def choose(observations: np.ndarray) -> np.ndarray:
         network.eval()
-        logits, _ = network(torch.from_numpy(observations).to(device))
-        return logits.argmax(-1).cpu().numpy()
+        if not mirror_tta:
+            logits, _ = network(torch.from_numpy(observations).to(device))
+            return logits.argmax(-1).cpu().numpy()
+        flipped = observations.copy()
+        slots = flipped[:, : layout.max_fruits * layout.fruit_fields].reshape(
+            len(flipped), layout.max_fruits, layout.fruit_fields
+        )
+        occupied = slots[:, :, 0] > 0
+        slots[:, :, 1] = np.where(occupied, mirror_sum_x - slots[:, :, 1], 0.0)
+        both = np.concatenate([observations, flipped], axis=0)
+        logits, _ = network(torch.from_numpy(both).to(device))
+        n = len(observations)
+        avg_logits = 0.5 * (logits[:n] + logits[n:].flip(dims=[-1]))
+        return avg_logits.argmax(-1).cpu().numpy()
 
     return choose
 
@@ -161,6 +183,11 @@ def main() -> None:
         default=0.02,
         help="policy log-prior tie-breaker weight during search",
     )
+    parser.add_argument(
+        "--mirror-tta",
+        action="store_true",
+        help="average 0-ply logits with their left-right mirrored board",
+    )
     parser.add_argument("--log", type=Path, help="also append the log to this file")
     args = parser.parse_args()
     log = Log(args.log)
@@ -192,8 +219,9 @@ def main() -> None:
             )
             player_label = f"{args.model.name} ({depth_tag})"
         else:
-            player_policy = greedy_policy(network, device)
-            player_label = args.model.name
+            player_policy = greedy_policy(network, device, mirror_tta=args.mirror_tta)
+            tta_tag = " (mirror-tta)" if args.mirror_tta else ""
+            player_label = f"{args.model.name}{tta_tag}"
         log.info(SOURCE, f"player {player_label}: {args.seeds} empty and {args.late} late games")
         player = play(pool, player_policy, seeds, args.max_drops, log, starts)
         if args.baseline:

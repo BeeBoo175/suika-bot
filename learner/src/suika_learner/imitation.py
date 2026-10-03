@@ -10,6 +10,7 @@ Usage: cd learner; uv run suika-imitate
 from __future__ import annotations
 
 import argparse
+import copy
 from pathlib import Path
 
 import numpy as np
@@ -122,6 +123,9 @@ def train(
     value_coef: float = 0.5,
     label_sigma: float = 0.0,
     quality_weight: bool = False,
+    weight_decay: float = 1e-4,
+    ema_decay: float = 0.0,
+    warmup_epochs: int = 0,
 ) -> tuple[PolicyValueNet, dict]:
     config = config or NetworkConfig()
     torch.manual_seed(seed)
@@ -157,20 +161,32 @@ def train(
         f"config {config}",
     )
     network = PolicyValueNet(data.layout, config).to(device)
-    optimizer = torch.optim.AdamW(network.parameters(), lr=learning_rate, weight_decay=1e-4)
+    ema_network = copy.deepcopy(network).eval() if ema_decay > 0.0 else None
+    optimizer = torch.optim.AdamW(
+        network.parameters(), lr=learning_rate, weight_decay=weight_decay
+    )
+    cosine_epochs = max(epochs - warmup_epochs, 1)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(epochs, 1), eta_min=learning_rate * 0.1
+        optimizer, T_max=cosine_epochs, eta_min=learning_rate * 0.02
     )
     generator = torch.Generator(device=device).manual_seed(seed)
     report: dict = {}
     best_loss = float("inf")
     best_state: dict[str, torch.Tensor] | None = None
     best_report: dict = {}
+    steps_per_epoch = max((len(train_y) + batch - 1) // batch, 1)
+    warmup_steps = warmup_epochs * steps_per_epoch
+    global_step = 0
     for epoch in range(1, epochs + 1):
         network.train()
         order = torch.randperm(len(train_y), device=device, generator=generator)
         loss_sum = 0.0
         for start in range(0, len(order), batch):
+            global_step += 1
+            if warmup_steps > 0 and global_step <= warmup_steps:
+                scale = global_step / warmup_steps
+                for group in optimizer.param_groups:
+                    group["lr"] = learning_rate * scale
             index = order[start : start + batch]
             logits, values = network(train_x[index])
             per_example = column_policy_loss(logits, train_y[index], label_sigma)
@@ -184,14 +200,21 @@ def train(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(network.parameters(), 2.0)
             optimizer.step()
+            if ema_network is not None:
+                with torch.no_grad():
+                    pairs = zip(ema_network.parameters(), network.parameters(), strict=True)
+                    for ema_p, param in pairs:
+                        ema_p.mul_(ema_decay).add_(param, alpha=1.0 - ema_decay)
             loss_sum += loss.item() * len(index)
-        scheduler.step()
-        report = evaluate(network, held_x, held_y, batch, value_targets=held_v)
+        if epoch > warmup_epochs:
+            scheduler.step()
+        eval_model = ema_network if ema_network is not None else network
+        report = evaluate(eval_model, held_x, held_y, batch, value_targets=held_v)
         report["trainLoss"] = loss_sum / len(order)
         if report["loss"] < best_loss:
             best_loss = report["loss"]
             best_state = {
-                key: val.detach().cpu().clone() for key, val in network.state_dict().items()
+                key: val.detach().cpu().clone() for key, val in eval_model.state_dict().items()
             }
             best_report = dict(report)
         val_note = f", value R2 {report['valueR2']:.3f}" if "valueR2" in report else ""
@@ -221,9 +244,13 @@ def main() -> None:
     parser.add_argument("--pairwise", action="store_true")
     parser.add_argument("--edge-values", action="store_true")
     parser.add_argument("--column-attn", action="store_true")
+    parser.add_argument("--queue-in-encoder", action="store_true")
     parser.add_argument("--dropout", type=float, default=0.0)
     parser.add_argument("--label-sigma", type=float, default=0.0)
     parser.add_argument("--quality-weight", action="store_true")
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--ema-decay", type=float, default=0.0)
+    parser.add_argument("--warmup-epochs", type=int, default=0)
     parser.add_argument("--width", type=int, default=64)
     parser.add_argument("--layers", type=int, default=2)
     parser.add_argument("--heads", type=int, default=4)
@@ -243,6 +270,7 @@ def main() -> None:
         edge_values=args.edge_values,
         dropout=args.dropout,
         column_attn=args.column_attn,
+        queue_in_encoder=args.queue_in_encoder,
     )
     network, report = train(
         data,
@@ -256,6 +284,9 @@ def main() -> None:
         value_coef=args.value_coef,
         label_sigma=args.label_sigma,
         quality_weight=args.quality_weight,
+        weight_decay=args.weight_decay,
+        ema_decay=args.ema_decay,
+        warmup_epochs=args.warmup_epochs,
     )
     output = args.output or default_model()
     save_network(network, output, {"heldOut": report, "seed": args.seed})

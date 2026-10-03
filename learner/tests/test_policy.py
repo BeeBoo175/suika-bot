@@ -7,7 +7,7 @@ from suika_learner.expert_data import ExpertData, ObservationLayout, mirrored
 from suika_learner.imitation import column_policy_loss, split_games
 from suika_learner.log import Log
 from suika_learner.model import NetworkConfig, PolicyValueNet, load_network, save_network
-from suika_learner.play_check import paired_interval, play, random_policy
+from suika_learner.play_check import greedy_policy, paired_interval, play, random_policy
 
 LAYOUT = ObservationLayout(
     observation_size=199, max_fruits=64, fruit_fields=3, bag_types=5, columns=8
@@ -128,6 +128,27 @@ def test_column_interaction_head_runs_and_reloads(tmp_path):
     reloaded = load_network(path, torch.device("cpu"))
     assert reloaded.config.column_attn is True
     torch.testing.assert_close(reloaded(rows)[0], logits)
+
+
+def test_queue_in_encoder_and_mirror_tta_produce_symmetric_choices():
+    torch.manual_seed(0)
+    config = NetworkConfig(
+        width=32,
+        layers=2,
+        heads=4,
+        hidden=64,
+        pairwise=True,
+        edge_values=True,
+        column_attn=True,
+        queue_in_encoder=True,
+    )
+    network = PolicyValueNet(LAYOUT, config).eval()
+    board = np.stack([observation([(4, 0.06, 0.37), (6, 0.21, 0.35)], held=3, next_fruit=5)])
+    flipped, _ = mirrored(board, np.array([0]), LAYOUT, AXIS)
+    tta = greedy_policy(network, torch.device("cpu"), mirror_tta=True)
+    col = int(tta(board)[0])
+    flipped_col = int(tta(flipped)[0])
+    assert flipped_col == LAYOUT.columns - 1 - col
 
 
 def test_mirroring_flips_occupied_fruit_and_columns_only():
