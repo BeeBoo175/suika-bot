@@ -1,0 +1,513 @@
+//! PyO3 native Rayon-parallel environment pool matching `packages/sim/src/suika-env.ts` 1-to-1.
+
+use std::collections::HashMap;
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use rayon::prelude::*;
+
+use crate::fruit_queue::{
+    at_rest, sample_drop_columns, step_until_calm, FruitQueue, CALM_QUIET_STEPS,
+};
+use crate::real_game::{FruitState, RealGame};
+
+const MAX_FRUITS: usize = 64;
+const FRUIT_FIELDS: usize = 3;
+const BAG_TYPES: usize = 5;
+const OBSERVATION_SIZE: usize = MAX_FRUITS * FRUIT_FIELDS + 2 + BAG_TYPES;
+const CHERRY: u8 = 1;
+
+fn encode_observation(
+    fruits: &[FruitState],
+    held: u8,
+    next: u8,
+    bag_remaining: [f32; BAG_TYPES],
+) -> [f32; OBSERVATION_SIZE] {
+    let mut values = [0.0f32; OBSERVATION_SIZE];
+    let mut sorted: Vec<&FruitState> = fruits.iter().collect();
+    sorted.sort_by(|a, b| b.y.total_cmp(&a.y));
+    for (slot, fruit) in sorted.into_iter().take(MAX_FRUITS).enumerate() {
+        let base = slot * FRUIT_FIELDS;
+        values[base] = fruit.fruit_type as f32;
+        values[base + 1] = fruit.x;
+        values[base + 2] = fruit.y;
+    }
+    let tail = MAX_FRUITS * FRUIT_FIELDS;
+    values[tail] = held as f32;
+    values[tail + 1] = next as f32;
+    values[tail + 2..tail + 2 + BAG_TYPES].copy_from_slice(&bag_remaining);
+    values
+}
+
+struct Ply1Entry {
+    rest: Option<Vec<FruitState>>,
+    dead: bool,
+}
+
+struct RustSuikaEnv {
+    columns: usize,
+    game: Option<RealGame>,
+    queue: Option<FruitQueue>,
+    held: u8,
+    next: u8,
+    drops: i64,
+    ply1_cache: HashMap<usize, Ply1Entry>,
+}
+
+impl RustSuikaEnv {
+    fn new(columns: usize) -> Self {
+        Self {
+            columns,
+            game: None,
+            queue: None,
+            held: CHERRY,
+            next: CHERRY,
+            drops: 0,
+            ply1_cache: HashMap::new(),
+        }
+    }
+
+    fn reset(
+        &mut self,
+        seed: i64,
+        start: Option<&[(u8, f64, f64)]>,
+    ) -> ([f32; OBSERVATION_SIZE], bool) {
+        self.ply1_cache.clear();
+        let initial: Vec<FruitState> = match start {
+            Some(items) => items
+                .iter()
+                .map(|&(ft, x, y)| FruitState {
+                    fruit_type: ft,
+                    x: x as f32,
+                    y: y as f32,
+                    vx: 0.0,
+                    vy: 0.0,
+                    angle: 0.0,
+                    angular_velocity: 0.0,
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let mut game = RealGame::new(&initial);
+        if start.is_some() {
+            step_until_calm(&mut game, CALM_QUIET_STEPS);
+        }
+        let mut queue = FruitQueue::new(seed as u32);
+        let held = queue.next_fruit();
+        let next = queue.next_fruit();
+        let obs = encode_observation(&game.snapshot(), held, next, queue.remaining());
+        let over = game.is_dead();
+        self.game = Some(game);
+        self.queue = Some(queue);
+        self.held = held;
+        self.next = next;
+        self.drops = 0;
+        (obs, over)
+    }
+
+    fn step(
+        &mut self,
+        column: usize,
+    ) -> Result<([f32; OBSERVATION_SIZE], f32, bool, i64, i64), String> {
+        let game = self
+            .game
+            .as_mut()
+            .ok_or_else(|| "reset the environment before using it".to_string())?;
+        if column >= self.columns {
+            return Err(format!("column {column} out of range 0..{}", self.columns));
+        }
+        if game.is_dead() {
+            return Err("the game is over; reset before stepping again".to_string());
+        }
+        self.ply1_cache.clear();
+        let before = game.score;
+        let drop_x = sample_drop_columns(self.held, self.columns)[column];
+        game.drop_fruit(self.held, drop_x);
+        step_until_calm(game, CALM_QUIET_STEPS);
+        self.drops += 1;
+        let queue = self.queue.as_mut().unwrap();
+        self.held = self.next;
+        self.next = queue.next_fruit();
+        let snap = game.snapshot();
+        let obs = encode_observation(&snap, self.held, self.next, queue.remaining());
+        Ok((
+            obs,
+            (game.score - before) as f32,
+            game.is_dead(),
+            self.drops,
+            snap.len() as i64,
+        ))
+    }
+
+    fn snapshot_context(&self) -> Result<(Vec<FruitState>, u8, u8, [f32; BAG_TYPES]), String> {
+        let game = self
+            .game
+            .as_ref()
+            .ok_or_else(|| "reset the environment before using it".to_string())?;
+        if game.is_dead() {
+            return Err("the game is over; reset before probing".to_string());
+        }
+        let rest = at_rest(&game.snapshot());
+        let bag = self.queue.as_ref().unwrap().remaining();
+        Ok((rest, self.held, self.next, bag))
+    }
+}
+
+#[pyclass]
+struct RustPool {
+    envs: Vec<RustSuikaEnv>,
+    columns: usize,
+}
+
+#[pymethods]
+impl RustPool {
+    #[new]
+    fn new(size: usize, columns: usize) -> PyResult<Self> {
+        if size == 0 || columns < 2 {
+            return Err(PyValueError::new_err("need size >= 1 and columns >= 2"));
+        }
+        let envs = (0..size).map(|_| RustSuikaEnv::new(columns)).collect();
+        Ok(Self { envs, columns })
+    }
+
+    #[getter]
+    fn size(&self) -> usize {
+        self.envs.len()
+    }
+
+    #[getter]
+    fn columns(&self) -> usize {
+        self.columns
+    }
+
+    #[getter]
+    fn observation_size(&self) -> usize {
+        OBSERVATION_SIZE
+    }
+
+    #[getter]
+    fn max_fruits(&self) -> usize {
+        MAX_FRUITS
+    }
+
+    #[getter]
+    fn fruit_fields(&self) -> usize {
+        FRUIT_FIELDS
+    }
+
+    #[getter]
+    fn bag_types(&self) -> usize {
+        BAG_TYPES
+    }
+
+    fn reset(
+        &mut self,
+        py: Python<'_>,
+        games: Vec<usize>,
+        seeds: Vec<i64>,
+        starts: Vec<Option<Vec<(u8, f64, f64)>>>,
+    ) -> PyResult<(Vec<f32>, Vec<bool>)> {
+        if games.len() != seeds.len() || games.len() != starts.len() {
+            return Err(PyValueError::new_err(
+                "games, seeds, and starts must have equal length",
+            ));
+        }
+        let n = self.envs.len();
+        for &g in &games {
+            if g >= n {
+                return Err(PyValueError::new_err(format!("game index {g} >= {n}")));
+            }
+        }
+        let envs = &mut self.envs;
+        let columns = self.columns;
+        let out = py.allow_threads(|| {
+            let mut obs_flat = vec![0.0f32; games.len() * OBSERVATION_SIZE];
+            let mut over = vec![false; games.len()];
+            let results: Vec<(usize, [f32; OBSERVATION_SIZE], bool, RustSuikaEnv)> = games
+                .par_iter()
+                .zip(seeds.par_iter())
+                .zip(starts.par_iter())
+                .enumerate()
+                .map(|(pos, ((&_g, &seed), start))| {
+                    let mut env = RustSuikaEnv::new(columns);
+                    let (obs, dead) = env.reset(seed, start.as_deref());
+                    (pos, obs, dead, env)
+                })
+                .collect();
+            for (pos, obs, dead, env) in results {
+                let g = games[pos];
+                envs[g] = env;
+                obs_flat[pos * OBSERVATION_SIZE..(pos + 1) * OBSERVATION_SIZE]
+                    .copy_from_slice(&obs);
+                over[pos] = dead;
+            }
+            (obs_flat, over)
+        });
+        Ok(out)
+    }
+
+    fn step(
+        &mut self,
+        py: Python<'_>,
+        columns: Vec<usize>,
+    ) -> PyResult<(Vec<f32>, Vec<f32>, Vec<bool>, Vec<i64>, Vec<i64>)> {
+        if columns.len() != self.envs.len() {
+            return Err(PyValueError::new_err(format!(
+                "expected {} columns, got {}",
+                self.envs.len(),
+                columns.len()
+            )));
+        }
+        self.step_range(py, 0, columns)
+    }
+
+    fn step_range(
+        &mut self,
+        py: Python<'_>,
+        start: usize,
+        columns: Vec<usize>,
+    ) -> PyResult<(Vec<f32>, Vec<f32>, Vec<bool>, Vec<i64>, Vec<i64>)> {
+        let end = start + columns.len();
+        if end > self.envs.len() {
+            return Err(PyValueError::new_err(format!(
+                "step_range {start}..{end} out of bounds for pool size {}",
+                self.envs.len()
+            )));
+        }
+        let envs = &mut self.envs[start..end];
+        let res: Result<Vec<_>, String> = py.allow_threads(|| {
+            envs.par_iter_mut()
+                .zip(columns.par_iter())
+                .map(|(env, &col)| env.step(col))
+                .collect()
+        });
+        let items = res.map_err(PyValueError::new_err)?;
+        let n = items.len();
+        let mut obs_flat = Vec::with_capacity(n * OBSERVATION_SIZE);
+        let mut score_gain = Vec::with_capacity(n);
+        let mut died = Vec::with_capacity(n);
+        let mut drops = Vec::with_capacity(n);
+        let mut fruit_count = Vec::with_capacity(n);
+        for (obs, gain, dead, d, fc) in items {
+            obs_flat.extend_from_slice(&obs);
+            score_gain.push(gain);
+            died.push(dead);
+            drops.push(d);
+            fruit_count.push(fc);
+        }
+        Ok((obs_flat, score_gain, died, drops, fruit_count))
+    }
+
+    fn probe(
+        &mut self,
+        py: Python<'_>,
+        candidates: Vec<Vec<usize>>,
+    ) -> PyResult<(Vec<f32>, Vec<f32>, Vec<bool>, Vec<i64>)> {
+        if candidates.len() != self.envs.len() {
+            return Err(PyValueError::new_err("candidates length must equal pool size"));
+        }
+        let k = candidates.first().map(|c| c.len()).unwrap_or(0);
+        if k == 0 || candidates.iter().any(|c| c.len() != k) {
+            return Err(PyValueError::new_err("candidates must have uniform K >= 1"));
+        }
+        for row in &candidates {
+            for &col in row {
+                if col >= self.columns {
+                    return Err(PyValueError::new_err("candidate column out of range"));
+                }
+            }
+        }
+        let cols_count = self.columns;
+        let contexts: Vec<_> = self
+            .envs
+            .iter()
+            .map(|e| e.snapshot_context())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(PyValueError::new_err)?;
+
+        let cands = &candidates;
+        let tasks: Vec<(usize, usize, usize)> = (0..self.envs.len())
+            .flat_map(|g| (0..k).map(move |ki| (g, ki, cands[g][ki])))
+            .collect();
+
+        let results: Vec<(
+            usize,
+            usize,
+            [f32; OBSERVATION_SIZE],
+            f32,
+            bool,
+            i64,
+            Option<Vec<FruitState>>,
+        )> = py.allow_threads(|| {
+            tasks
+                .par_iter()
+                .map(|&(g, _ki, col)| {
+                    let (ref rest, held, next, bag) = contexts[g];
+                    let drop_x = sample_drop_columns(held, cols_count)[col];
+                    let mut sim = RealGame::new(rest);
+                    sim.drop_fruit(held, drop_x);
+                    step_until_calm(&mut sim, CALM_QUIET_STEPS);
+                    let dead = sim.is_dead();
+                    let after = sim.snapshot();
+                    let obs = encode_observation(&after, next, CHERRY, bag);
+                    let cached_rest = if dead { None } else { Some(at_rest(&after)) };
+                    (
+                        g,
+                        col,
+                        obs,
+                        sim.score as f32,
+                        dead,
+                        after.len() as i64,
+                        cached_rest,
+                    )
+                })
+                .collect()
+        });
+
+        for env in &mut self.envs {
+            env.ply1_cache.clear();
+        }
+        let total = tasks.len();
+        let mut obs_flat = Vec::with_capacity(total * OBSERVATION_SIZE);
+        let mut score_gain = Vec::with_capacity(total);
+        let mut died = Vec::with_capacity(total);
+        let mut fruit_count = Vec::with_capacity(total);
+        for (g, col, obs, gain, dead, fc, cached_rest) in results {
+            self.envs[g].ply1_cache.insert(
+                col,
+                Ply1Entry {
+                    rest: cached_rest,
+                    dead,
+                },
+            );
+            obs_flat.extend_from_slice(&obs);
+            score_gain.push(gain);
+            died.push(dead);
+            fruit_count.push(fc);
+        }
+        Ok((obs_flat, score_gain, died, fruit_count))
+    }
+
+    fn probe2(
+        &mut self,
+        py: Python<'_>,
+        col1: Vec<Vec<usize>>,
+        col2: Vec<Vec<Vec<usize>>>,
+    ) -> PyResult<(Vec<f32>, Vec<f32>, Vec<bool>, Vec<i64>)> {
+        let n = self.envs.len();
+        if col1.len() != n || col2.len() != n {
+            return Err(PyValueError::new_err("col1/col2 length must equal pool size"));
+        }
+        let k1 = col1.first().map(|c| c.len()).unwrap_or(0);
+        let k2 = col2
+            .first()
+            .and_then(|c| c.first())
+            .map(|c| c.len())
+            .unwrap_or(0);
+        if k1 == 0 || k2 == 0 {
+            return Err(PyValueError::new_err("probe2 requires K1 >= 1 and K2 >= 1"));
+        }
+        let cols_count = self.columns;
+        let contexts: Vec<_> = self
+            .envs
+            .iter()
+            .map(|e| e.snapshot_context())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(PyValueError::new_err)?;
+
+        let mut missing: Vec<(usize, usize)> = Vec::new();
+        for g in 0..n {
+            for &c1 in &col1[g] {
+                if c1 >= cols_count {
+                    return Err(PyValueError::new_err("col1 out of range"));
+                }
+                if !self.envs[g].ply1_cache.contains_key(&c1) {
+                    missing.push((g, c1));
+                }
+            }
+            for row in &col2[g] {
+                for &c2 in row {
+                    if c2 >= cols_count {
+                        return Err(PyValueError::new_err("col2 out of range"));
+                    }
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let computed: Vec<(usize, usize, Option<Vec<FruitState>>, bool)> =
+                py.allow_threads(|| {
+                    missing
+                        .par_iter()
+                        .map(|&(g, c1)| {
+                            let (ref rest, held, _next, _bag) = contexts[g];
+                            let drop_x = sample_drop_columns(held, cols_count)[c1];
+                            let mut sim = RealGame::new(rest);
+                            sim.drop_fruit(held, drop_x);
+                            step_until_calm(&mut sim, CALM_QUIET_STEPS);
+                            let dead = sim.is_dead();
+                            let next_rest = if dead {
+                                None
+                            } else {
+                                Some(at_rest(&sim.snapshot()))
+                            };
+                            (g, c1, next_rest, dead)
+                        })
+                        .collect()
+                });
+            for (g, c1, next_rest, dead) in computed {
+                self.envs[g].ply1_cache.insert(
+                    c1,
+                    Ply1Entry {
+                        rest: next_rest,
+                        dead,
+                    },
+                );
+            }
+        }
+
+        let tasks: Vec<(usize, usize, usize)> = (0..n)
+            .flat_map(|g| (0..k1).flat_map(move |i1| (0..k2).map(move |i2| (g, i1, i2))))
+            .collect();
+        let envs_ref = &self.envs;
+        let results: Vec<([f32; OBSERVATION_SIZE], f32, bool, i64)> = py.allow_threads(|| {
+            tasks
+                .par_iter()
+                .map(|&(g, i1, i2)| {
+                    let c1 = col1[g][i1];
+                    let c2 = col2[g][i1][i2];
+                    let entry = envs_ref[g].ply1_cache.get(&c1).unwrap();
+                    if entry.dead || entry.rest.is_none() {
+                        return ([0.0f32; OBSERVATION_SIZE], 0.0, true, MAX_FRUITS as i64);
+                    }
+                    let (_rest0, _held, next, bag) = &contexts[g];
+                    let drop_x2 = sample_drop_columns(*next, cols_count)[c2];
+                    let mut sim2 = RealGame::new(entry.rest.as_ref().unwrap());
+                    sim2.drop_fruit(*next, drop_x2);
+                    step_until_calm(&mut sim2, CALM_QUIET_STEPS);
+                    let after2 = sim2.snapshot();
+                    let obs = encode_observation(&after2, CHERRY, CHERRY, *bag);
+                    (obs, sim2.score as f32, sim2.is_dead(), after2.len() as i64)
+                })
+                .collect()
+        });
+
+        let total = results.len();
+        let mut obs_flat = Vec::with_capacity(total * OBSERVATION_SIZE);
+        let mut score_gain = Vec::with_capacity(total);
+        let mut died = Vec::with_capacity(total);
+        let mut fruit_count = Vec::with_capacity(total);
+        for (obs, gain, dead, fc) in results {
+            obs_flat.extend_from_slice(&obs);
+            score_gain.push(gain);
+            died.push(dead);
+            fruit_count.push(fc);
+        }
+        Ok((obs_flat, score_gain, died, fruit_count))
+    }
+}
+
+#[pymodule]
+fn suika_rust_env(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<RustPool>()?;
+    Ok(())
+}

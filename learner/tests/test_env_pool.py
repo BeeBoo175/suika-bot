@@ -52,12 +52,57 @@ def test_a_bad_column_reaches_no_worker(pool):
     assert pool.step(np.zeros(4, dtype=np.int64)).drops.tolist() == [1, 1, 1, 1]
 
 
-def test_a_worker_rejection_names_the_worker_and_leaves_the_pipes_in_step(pool):
-    starts = [{"replay": "missing-replay.bin", "drop": 10}, None]
-    with pytest.raises(EnvWorkerError, match="worker-0.*missing-replay"):
-        pool.reset([0, 2], [1, 2], starts)
-    pool.reset([0, 1, 2, 3], [1, 2, 3, 4])
-    assert pool.step(np.zeros(4, dtype=np.int64)).drops.tolist() == [1, 1, 1, 1]
+def test_a_worker_rejection_names_the_worker_and_leaves_the_pipes_in_step():
+    with EnvPool(workers=2, games_per_worker=2, columns=COLUMNS, log=Log(), backend="node") as node:
+        starts = [{"replay": "missing-replay.bin", "drop": 10}, None]
+        with pytest.raises(EnvWorkerError, match="worker-0.*missing-replay"):
+            node.reset([0, 2], [1, 2], starts)
+        node.reset([0, 1, 2, 3], [1, 2, 3, 4])
+        assert node.step(np.zeros(4, dtype=np.int64)).drops.tolist() == [1, 1, 1, 1]
+
+
+def test_rust_pool_matches_node_pool_on_reset_step_probe_and_probe2():
+    with (
+        EnvPool(workers=2, games_per_worker=2, columns=COLUMNS, log=Log(), backend="rust") as rust,
+        EnvPool(workers=2, games_per_worker=2, columns=COLUMNS, log=Log(), backend="node") as node,
+    ):
+        assert rust.backend == "rust"
+        assert node.backend == "node"
+        r_obs = rust.reset([0, 1, 2, 3], [101, 202, 303, 404])
+        n_obs = node.reset([0, 1, 2, 3], [101, 202, 303, 404])
+        np.testing.assert_allclose(r_obs, n_obs, atol=1e-6)
+
+        for col in [1, 5, 3, 6, 2, 4]:
+            cols = np.full(4, col, dtype=np.int64)
+            rb = rust.step(cols)
+            nb = node.step(cols)
+            np.testing.assert_allclose(rb.observations, nb.observations, atol=1e-5)
+            np.testing.assert_array_equal(rb.score_gain, nb.score_gain)
+            np.testing.assert_array_equal(rb.died, nb.died)
+            np.testing.assert_array_equal(rb.drops, nb.drops)
+
+        cands = np.array([[0, 3, 7], [1, 4, 6], [2, 5, 7], [0, 2, 4]], dtype=np.int64)
+        rp = rust.probe(cands)
+        np_ = node.probe(cands)
+        np.testing.assert_allclose(rp.observations, np_.observations, atol=1e-5)
+        np.testing.assert_array_equal(rp.score_gain, np_.score_gain)
+        np.testing.assert_array_equal(rp.died, np_.died)
+
+        col1 = np.array([[0, 3], [1, 4], [2, 5], [0, 2]], dtype=np.int64)
+        col2 = np.array(
+            [
+                [[1, 6], [2, 7]],
+                [[0, 5], [3, 6]],
+                [[1, 4], [0, 7]],
+                [[3, 5], [1, 6]],
+            ],
+            dtype=np.int64,
+        )
+        rp2 = rust.probe2(col1, col2)
+        np2 = node.probe2(col1, col2)
+        np.testing.assert_allclose(rp2.observations, np2.observations, atol=1e-5)
+        np.testing.assert_array_equal(rp2.score_gain, np2.score_gain)
+        np.testing.assert_array_equal(rp2.died, np2.died)
 
 
 def test_throughput_check_restarts_finished_games_and_reports_a_rate(pool):

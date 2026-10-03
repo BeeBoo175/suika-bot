@@ -162,8 +162,35 @@ def _answers(workers: list[_Worker]) -> list[dict]:
     return answers
 
 
+def _load_rust_pool():
+    try:
+        import suika_rust_env
+
+        return suika_rust_env.RustPool
+    except ImportError:
+        return None
+
+
+def _rust_starts(starts: list[dict | None]) -> list[list[tuple[int, float, float]] | None]:
+    converted: list[list[tuple[int, float, float]] | None] = []
+    for item in starts:
+        if item is None:
+            converted.append(None)
+        elif "board" in item:
+            converted.append(
+                [(int(f["type"]), float(f["x"]), float(f["y"])) for f in item["board"]]
+            )
+        else:
+            raise EnvWorkerError(f"rust-pool: unsupported start payload {item}")
+    return converted
+
+
 class EnvPool:
-    """`workers` Node processes with `games_per_worker` games each, all with `columns` columns."""
+    """`workers` simulated workers with `games_per_worker` games each, all with `columns` columns.
+
+    Uses the in-process Rayon-parallel Rust extension (`suika_rust_env`) automatically when built,
+    falling back to Node.js worker processes (or when `backend="node"` / `SUIKA_ENV_BACKEND=node`).
+    """
 
     def __init__(
         self,
@@ -173,12 +200,37 @@ class EnvPool:
         log: Log,
         node: str = "node",
         root: Path = REPO_ROOT,
+        backend: str = "auto",
     ):
         if workers < 1 or games_per_worker < 1:
             raise ValueError(
                 f"need at least one worker and one game, not {workers} x {games_per_worker}"
             )
         self._workers: list[_Worker] = []
+        self._rust = None
+        self._pending_rust: dict[tuple[int | None, int | None, int | None], StepBatch] = {}
+        self.worker_count = workers
+        self.games_per_worker = games_per_worker
+        self.size = workers * games_per_worker
+        self.replaced_starts = 0
+
+        mode = os.environ.get("SUIKA_ENV_BACKEND", "auto") if backend == "auto" else backend
+        rust_cls = _load_rust_pool() if mode in ("auto", "rust") else None
+        if mode == "rust" and rust_cls is None:
+            raise ImportError("suika_rust_env Rust extension is not installed")
+        if rust_cls is not None:
+            self._rust = rust_cls(self.size, columns)
+            self.layout = Layout(
+                games=games_per_worker,
+                columns=columns,
+                observation_size=self._rust.observation_size,
+                max_fruits=self._rust.max_fruits,
+                fruit_fields=self._rust.fruit_fields,
+                bag_types=self._rust.bag_types,
+            )
+            self.backend = "rust"
+            return
+
         try:
             for index in range(workers):
                 self._workers.append(_Worker(index, games_per_worker, columns, log, node, root))
@@ -188,10 +240,7 @@ class EnvPool:
             self.close()
             raise
         self.layout = self._workers[0].layout
-        self.worker_count = workers
-        self.games_per_worker = games_per_worker
-        self.size = workers * games_per_worker
-        self.replaced_starts = 0
+        self.backend = "node"
 
     def reset(
         self,
@@ -231,10 +280,17 @@ class EnvPool:
     def _reset_once(
         self, games: list[int], seeds: list[int], starts: list[dict | None]
     ) -> tuple[np.ndarray, np.ndarray]:
-        by_worker: dict[int, list[int]] = {}
-        for position, game in enumerate(games):
+        for game in games:
             if not 0 <= game < self.size:
                 raise ValueError(f"no game {game}; the pool has {self.size}")
+        if self._rust is not None:
+            obs_flat, over = self._rust.reset(games, seeds, _rust_starts(starts))
+            observations = np.asarray(obs_flat, dtype=np.float32).reshape(
+                len(games), self.layout.observation_size
+            )
+            return observations, np.asarray(over, dtype=bool)
+        by_worker: dict[int, list[int]] = {}
+        for position, game in enumerate(games):
             by_worker.setdefault(game // self.games_per_worker, []).append(position)
         for worker, positions in by_worker.items():
             self._workers[worker].send(
@@ -255,19 +311,40 @@ class EnvPool:
 
     def step_start(self, worker_slice: slice, columns: np.ndarray) -> None:
         """Dispatches a drop step to a subset of workers without blocking for answers."""
-        subset = self._workers[worker_slice]
-        expected = len(subset) * self.games_per_worker
+        start_w, stop_w, step_w = worker_slice.indices(self.worker_count)
+        expected = len(range(start_w, stop_w, step_w)) * self.games_per_worker
         columns = np.asarray(columns, dtype=np.int64)
         if columns.shape != (expected,):
             raise ValueError(f"need one column per game ({expected}), got shape {columns.shape}")
         if columns.min() < 0 or columns.max() >= self.layout.columns:
             raise ValueError(f"columns must lie in 0..{self.layout.columns - 1}")
+        if self._rust is not None:
+            if step_w != 1:
+                raise ValueError("rust backend requires contiguous worker slices")
+            obs_flat, gain, died, drops, fc = self._rust.step_range(
+                start_w * self.games_per_worker, columns.tolist()
+            )
+            key = (worker_slice.start, worker_slice.stop, worker_slice.step)
+            self._pending_rust[key] = StepBatch(
+                observations=np.asarray(obs_flat, dtype=np.float32).reshape(
+                    expected, self.layout.observation_size
+                ),
+                score_gain=np.asarray(gain, dtype=np.float32),
+                died=np.asarray(died, dtype=bool),
+                drops=np.asarray(drops, dtype=np.int64),
+                fruit_count=np.asarray(fc, dtype=np.int64),
+            )
+            return
+        subset = self._workers[worker_slice]
         per_worker = columns.reshape(len(subset), self.games_per_worker)
         for worker, actions in zip(subset, per_worker, strict=True):
             worker.send({"op": "step", "actions": actions.tolist()})
 
     def step_finish(self, worker_slice: slice) -> StepBatch:
         """Collects the answers for a worker subset previously started with `step_start`."""
+        if self._rust is not None:
+            key = (worker_slice.start, worker_slice.stop, worker_slice.step)
+            return self._pending_rust.pop(key)
         answers = _answers(self._workers[worker_slice])
         results = [result for answer in answers for result in answer["results"]]
         return StepBatch(
@@ -295,6 +372,17 @@ class EnvPool:
             )
         if arr.min() < 0 or arr.max() >= self.layout.columns:
             raise ValueError(f"columns must lie in 0..{self.layout.columns - 1}")
+        if self._rust is not None:
+            k = arr.shape[1]
+            obs_flat, gain, died, fc = self._rust.probe(arr.tolist())
+            return ProbeBatch(
+                observations=np.asarray(obs_flat, dtype=np.float32).reshape(
+                    self.size, k, self.layout.observation_size
+                ),
+                score_gain=np.asarray(gain, dtype=np.float32).reshape(self.size, k),
+                died=np.asarray(died, dtype=bool).reshape(self.size, k),
+                fruit_count=np.asarray(fc, dtype=np.int64).reshape(self.size, k),
+            )
         per_worker = arr.reshape(len(self._workers), self.games_per_worker, arr.shape[1])
         for worker, cand_slice in zip(self._workers, per_worker, strict=True):
             worker.send({"op": "probe", "candidates": cand_slice.tolist()})
@@ -332,6 +420,17 @@ class EnvPool:
             raise ValueError(f"col1 must lie in 0..{self.layout.columns - 1}")
         if c2.min() < 0 or c2.max() >= self.layout.columns:
             raise ValueError(f"col2 must lie in 0..{self.layout.columns - 1}")
+        if self._rust is not None:
+            k1, k2 = c1.shape[1], c2.shape[2]
+            obs_flat, gain, died, fc = self._rust.probe2(c1.tolist(), c2.tolist())
+            return Probe2Batch(
+                observations=np.asarray(obs_flat, dtype=np.float32).reshape(
+                    self.size, k1, k2, self.layout.observation_size
+                ),
+                score_gain=np.asarray(gain, dtype=np.float32).reshape(self.size, k1, k2),
+                died=np.asarray(died, dtype=bool).reshape(self.size, k1, k2),
+                fruit_count=np.asarray(fc, dtype=np.int64).reshape(self.size, k1, k2),
+            )
         gpw = self.games_per_worker
         for w_idx, worker in enumerate(self._workers):
             start = w_idx * gpw
