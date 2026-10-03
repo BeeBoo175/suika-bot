@@ -7,7 +7,14 @@ from suika_learner.expert_data import ExpertData, ObservationLayout, mirrored
 from suika_learner.imitation import column_policy_loss, split_games
 from suika_learner.log import Log
 from suika_learner.model import NetworkConfig, PolicyValueNet, load_network, save_network
-from suika_learner.play_check import greedy_policy, paired_interval, play, random_policy
+from suika_learner.play_check import (
+    GameRecord,
+    describe,
+    greedy_policy,
+    paired_interval,
+    play,
+    random_policy,
+)
 
 LAYOUT = ObservationLayout(
     observation_size=199, max_fruits=64, fruit_fields=3, bag_types=5, columns=8
@@ -178,6 +185,19 @@ def test_held_out_examples_come_from_whole_games_only():
 def test_paired_interval_brackets_a_clear_difference():
     low, high = paired_interval(np.full(50, 7.0) + np.random.default_rng(0).normal(0, 1, 50))
     assert 6 < low < 7 < high < 8
+
+
+def test_describe_reports_tail_scores_and_watermelon_thresholds():
+    records = [
+        GameRecord(seed=1, drops=200, score=2100.0, capped=False),
+        GameRecord(seed=2, drops=310, score=3200.0, capped=False),
+        GameRecord(seed=3, drops=520, score=5800.0, capped=False),
+    ]
+    summary = describe("player", records)
+    assert "max 520" in summary
+    assert "max 5800" in summary
+    assert ">=3k 2/3" in summary
+    assert ">=5.5k 1/3" in summary
 
 
 def test_play_records_one_game_per_seed_on_real_workers():

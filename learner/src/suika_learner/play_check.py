@@ -151,9 +151,14 @@ def describe(name: str, records: list[GameRecord]) -> str:
     drops = np.array([record.drops for record in records])
     scores = np.array([record.score for record in records])
     capped = sum(record.capped for record in records)
+    over_3k = int((scores >= 3000).sum())
+    over_5500 = int((scores >= 5500).sum())
     return (
         f"{name}: drops survived mean {drops.mean():.0f}, median {np.median(drops):.0f}, "
-        f"10th percentile {np.percentile(drops, 10):.0f}; score mean {scores.mean():.0f}; "
+        f"p10 {np.percentile(drops, 10):.0f}, p90 {np.percentile(drops, 90):.0f}, "
+        f"max {drops.max():.0f}; score mean {scores.mean():.0f}, "
+        f"p90 {np.percentile(scores, 90):.0f}, max {scores.max():.0f}, "
+        f">=3k {over_3k}/{len(records)}, >=5.5k {over_5500}/{len(records)}; "
         f"{capped} of {len(records)} reached the cap"
     )
 
