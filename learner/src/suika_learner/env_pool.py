@@ -284,9 +284,11 @@ class EnvPool:
             if not 0 <= game < self.size:
                 raise ValueError(f"no game {game}; the pool has {self.size}")
         if self._rust is not None:
-            obs_flat, over = self._rust.reset(games, seeds, _rust_starts(starts))
-            observations = np.asarray(obs_flat, dtype=np.float32).reshape(
-                len(games), self.layout.observation_size
+            obs_bytes, over = self._rust.reset(games, seeds, _rust_starts(starts))
+            observations = (
+                np.frombuffer(obs_bytes, dtype=np.float32)
+                .reshape(len(games), self.layout.observation_size)
+                .copy()
             )
             return observations, np.asarray(over, dtype=bool)
         by_worker: dict[int, list[int]] = {}
@@ -321,14 +323,14 @@ class EnvPool:
         if self._rust is not None:
             if step_w != 1:
                 raise ValueError("rust backend requires contiguous worker slices")
-            obs_flat, gain, died, drops, fc = self._rust.step_range(
+            obs_bytes, gain, died, drops, fc = self._rust.step_range(
                 start_w * self.games_per_worker, columns.tolist()
             )
             key = (worker_slice.start, worker_slice.stop, worker_slice.step)
             self._pending_rust[key] = StepBatch(
-                observations=np.asarray(obs_flat, dtype=np.float32).reshape(
-                    expected, self.layout.observation_size
-                ),
+                observations=np.frombuffer(obs_bytes, dtype=np.float32)
+                .reshape(expected, self.layout.observation_size)
+                .copy(),
                 score_gain=np.asarray(gain, dtype=np.float32),
                 died=np.asarray(died, dtype=bool),
                 drops=np.asarray(drops, dtype=np.int64),
@@ -374,11 +376,11 @@ class EnvPool:
             raise ValueError(f"columns must lie in 0..{self.layout.columns - 1}")
         if self._rust is not None:
             k = arr.shape[1]
-            obs_flat, gain, died, fc = self._rust.probe(arr.tolist())
+            obs_bytes, gain, died, fc = self._rust.probe(arr.tolist())
             return ProbeBatch(
-                observations=np.asarray(obs_flat, dtype=np.float32).reshape(
-                    self.size, k, self.layout.observation_size
-                ),
+                observations=np.frombuffer(obs_bytes, dtype=np.float32)
+                .reshape(self.size, k, self.layout.observation_size)
+                .copy(),
                 score_gain=np.asarray(gain, dtype=np.float32).reshape(self.size, k),
                 died=np.asarray(died, dtype=bool).reshape(self.size, k),
                 fruit_count=np.asarray(fc, dtype=np.int64).reshape(self.size, k),
@@ -422,11 +424,11 @@ class EnvPool:
             raise ValueError(f"col2 must lie in 0..{self.layout.columns - 1}")
         if self._rust is not None:
             k1, k2 = c1.shape[1], c2.shape[2]
-            obs_flat, gain, died, fc = self._rust.probe2(c1.tolist(), c2.tolist())
+            obs_bytes, gain, died, fc = self._rust.probe2(c1.tolist(), c2.tolist())
             return Probe2Batch(
-                observations=np.asarray(obs_flat, dtype=np.float32).reshape(
-                    self.size, k1, k2, self.layout.observation_size
-                ),
+                observations=np.frombuffer(obs_bytes, dtype=np.float32)
+                .reshape(self.size, k1, k2, self.layout.observation_size)
+                .copy(),
                 score_gain=np.asarray(gain, dtype=np.float32).reshape(self.size, k1, k2),
                 died=np.asarray(died, dtype=bool).reshape(self.size, k1, k2),
                 fruit_count=np.asarray(fc, dtype=np.int64).reshape(self.size, k1, k2),

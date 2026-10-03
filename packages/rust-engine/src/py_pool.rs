@@ -4,7 +4,15 @@ use std::collections::HashMap;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 use rayon::prelude::*;
+
+fn f32_as_pybytes<'py>(py: Python<'py>, data: &[f32]) -> Bound<'py, PyBytes> {
+    let bytes = unsafe {
+        std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
+    };
+    PyBytes::new(py, bytes)
+}
 
 use crate::fruit_queue::{
     at_rest, sample_drop_columns, step_until_calm, FruitQueue, CALM_QUIET_STEPS,
@@ -200,13 +208,13 @@ impl RustPool {
         BAG_TYPES
     }
 
-    fn reset(
+    fn reset<'py>(
         &mut self,
-        py: Python<'_>,
+        py: Python<'py>,
         games: Vec<usize>,
         seeds: Vec<i64>,
         starts: Vec<Option<Vec<(u8, f64, f64)>>>,
-    ) -> PyResult<(Vec<f32>, Vec<bool>)> {
+    ) -> PyResult<(Bound<'py, PyBytes>, Vec<bool>)> {
         if games.len() != seeds.len() || games.len() != starts.len() {
             return Err(PyValueError::new_err(
                 "games, seeds, and starts must have equal length",
@@ -220,7 +228,7 @@ impl RustPool {
         }
         let envs = &mut self.envs;
         let columns = self.columns;
-        let out = py.allow_threads(|| {
+        let (obs_flat, over) = py.allow_threads(|| {
             let mut obs_flat = vec![0.0f32; games.len() * OBSERVATION_SIZE];
             let mut over = vec![false; games.len()];
             let results: Vec<(usize, [f32; OBSERVATION_SIZE], bool, RustSuikaEnv)> = games
@@ -243,14 +251,14 @@ impl RustPool {
             }
             (obs_flat, over)
         });
-        Ok(out)
+        Ok((f32_as_pybytes(py, &obs_flat), over))
     }
 
-    fn step(
+    fn step<'py>(
         &mut self,
-        py: Python<'_>,
+        py: Python<'py>,
         columns: Vec<usize>,
-    ) -> PyResult<(Vec<f32>, Vec<f32>, Vec<bool>, Vec<i64>, Vec<i64>)> {
+    ) -> PyResult<(Bound<'py, PyBytes>, Vec<f32>, Vec<bool>, Vec<i64>, Vec<i64>)> {
         if columns.len() != self.envs.len() {
             return Err(PyValueError::new_err(format!(
                 "expected {} columns, got {}",
@@ -261,12 +269,12 @@ impl RustPool {
         self.step_range(py, 0, columns)
     }
 
-    fn step_range(
+    fn step_range<'py>(
         &mut self,
-        py: Python<'_>,
+        py: Python<'py>,
         start: usize,
         columns: Vec<usize>,
-    ) -> PyResult<(Vec<f32>, Vec<f32>, Vec<bool>, Vec<i64>, Vec<i64>)> {
+    ) -> PyResult<(Bound<'py, PyBytes>, Vec<f32>, Vec<bool>, Vec<i64>, Vec<i64>)> {
         let end = start + columns.len();
         if end > self.envs.len() {
             return Err(PyValueError::new_err(format!(
@@ -295,14 +303,14 @@ impl RustPool {
             drops.push(d);
             fruit_count.push(fc);
         }
-        Ok((obs_flat, score_gain, died, drops, fruit_count))
+        Ok((f32_as_pybytes(py, &obs_flat), score_gain, died, drops, fruit_count))
     }
 
-    fn probe(
+    fn probe<'py>(
         &mut self,
-        py: Python<'_>,
+        py: Python<'py>,
         candidates: Vec<Vec<usize>>,
-    ) -> PyResult<(Vec<f32>, Vec<f32>, Vec<bool>, Vec<i64>)> {
+    ) -> PyResult<(Bound<'py, PyBytes>, Vec<f32>, Vec<bool>, Vec<i64>)> {
         if candidates.len() != self.envs.len() {
             return Err(PyValueError::new_err("candidates length must equal pool size"));
         }
@@ -385,15 +393,15 @@ impl RustPool {
             died.push(dead);
             fruit_count.push(fc);
         }
-        Ok((obs_flat, score_gain, died, fruit_count))
+        Ok((f32_as_pybytes(py, &obs_flat), score_gain, died, fruit_count))
     }
 
-    fn probe2(
+    fn probe2<'py>(
         &mut self,
-        py: Python<'_>,
+        py: Python<'py>,
         col1: Vec<Vec<usize>>,
         col2: Vec<Vec<Vec<usize>>>,
-    ) -> PyResult<(Vec<f32>, Vec<f32>, Vec<bool>, Vec<i64>)> {
+    ) -> PyResult<(Bound<'py, PyBytes>, Vec<f32>, Vec<bool>, Vec<i64>)> {
         let n = self.envs.len();
         if col1.len() != n || col2.len() != n {
             return Err(PyValueError::new_err("col1/col2 length must equal pool size"));
@@ -502,7 +510,7 @@ impl RustPool {
             died.push(dead);
             fruit_count.push(fc);
         }
-        Ok((obs_flat, score_gain, died, fruit_count))
+        Ok((f32_as_pybytes(py, &obs_flat), score_gain, died, fruit_count))
     }
 }
 
