@@ -95,29 +95,42 @@ def play(
 
 
 def greedy_policy(
-    network: PolicyValueNet, device: torch.device, mirror_tta: bool = False
+    network: PolicyValueNet | list[PolicyValueNet],
+    device: torch.device,
+    mirror_tta: bool = False,
 ) -> Policy:
-    """The network's highest-scoring column every drop, optionally mirror-averaged (TTA)."""
-    layout = network.layout
+    """The network's (or ensemble's) highest-scoring column every drop, optionally mirror-TTA."""
+    networks = network if isinstance(network, list) else [network]
+    layout = networks[0].layout
     mirror_sum_x = LEFT_WALL_INNER_X + RIGHT_WALL_INNER_X
 
     @torch.no_grad()
     def choose(observations: np.ndarray) -> np.ndarray:
-        network.eval()
         if not mirror_tta:
-            logits, _ = network(torch.from_numpy(observations).to(device))
-            return logits.argmax(-1).cpu().numpy()
+            batch = torch.from_numpy(observations).to(device)
+            logits_sum: torch.Tensor | None = None
+            for net in networks:
+                net.eval()
+                logits, _ = net(batch)
+                logits_sum = logits if logits_sum is None else logits_sum + logits
+            assert logits_sum is not None
+            return logits_sum.argmax(-1).cpu().numpy()
         flipped = observations.copy()
         slots = flipped[:, : layout.max_fruits * layout.fruit_fields].reshape(
             len(flipped), layout.max_fruits, layout.fruit_fields
         )
         occupied = slots[:, :, 0] > 0
         slots[:, :, 1] = np.where(occupied, mirror_sum_x - slots[:, :, 1], 0.0)
-        both = np.concatenate([observations, flipped], axis=0)
-        logits, _ = network(torch.from_numpy(both).to(device))
+        both = torch.from_numpy(np.concatenate([observations, flipped], axis=0)).to(device)
         n = len(observations)
-        avg_logits = 0.5 * (logits[:n] + logits[n:].flip(dims=[-1]))
-        return avg_logits.argmax(-1).cpu().numpy()
+        logits_sum = None
+        for net in networks:
+            net.eval()
+            logits, _ = net(both)
+            sym = 0.5 * (logits[:n] + logits[n:].flip(dims=[-1]))
+            logits_sum = sym if logits_sum is None else logits_sum + sym
+        assert logits_sum is not None
+        return logits_sum.argmax(-1).cpu().numpy()
 
     return choose
 
@@ -157,7 +170,12 @@ def compare(player: list[GameRecord], baseline: list[GameRecord]) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--model", type=Path, default=default_model())
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=str(default_model()),
+        help="checkpoint path, or comma-separated paths for a 0-ply logit ensemble",
+    )
     parser.add_argument("--baseline", type=Path, help="a saved network; random columns if unset")
     parser.add_argument("--seeds", type=int, default=64, help="games from an empty container")
     parser.add_argument("--late", type=int, default=0, help="extra games from recorded boards")
@@ -188,11 +206,19 @@ def main() -> None:
         action="store_true",
         help="average 0-ply logits with their left-right mirrored board",
     )
+    parser.add_argument(
+        "--baseline-mirror-tta",
+        action="store_true",
+        help="also enable mirror-tta for the baseline model",
+    )
     parser.add_argument("--log", type=Path, help="also append the log to this file")
     args = parser.parse_args()
     log = Log(args.log)
     device = pick_device()
-    network = load_network(args.model, device)
+    model_paths = [Path(part.strip()) for part in args.model.split(",") if part.strip()]
+    networks = [load_network(path, device) for path in model_paths]
+    network = networks[0]
+    model_label = "+".join(path.name for path in model_paths)
     seeds = list(range(args.first_seed, args.first_seed + args.seeds + args.late))
     starts: dict[int, dict] = {}
     if args.late:
@@ -217,16 +243,19 @@ def main() -> None:
                 if args.search_ply2_k > 0
                 else f"1-ply top-{args.search_top_k}"
             )
-            player_label = f"{args.model.name} ({depth_tag})"
+            player_label = f"{model_label} ({depth_tag})"
         else:
-            player_policy = greedy_policy(network, device, mirror_tta=args.mirror_tta)
+            player_policy = greedy_policy(networks, device, mirror_tta=args.mirror_tta)
             tta_tag = " (mirror-tta)" if args.mirror_tta else ""
-            player_label = f"{args.model.name}{tta_tag}"
+            player_label = f"{model_label}{tta_tag}"
         log.info(SOURCE, f"player {player_label}: {args.seeds} empty and {args.late} late games")
         player = play(pool, player_policy, seeds, args.max_drops, log, starts)
         if args.baseline:
-            baseline_policy = greedy_policy(load_network(args.baseline, device), device)
-            baseline_name = args.baseline.name
+            baseline_policy = greedy_policy(
+                load_network(args.baseline, device), device, mirror_tta=args.baseline_mirror_tta
+            )
+            base_tta = " (mirror-tta)" if args.baseline_mirror_tta else ""
+            baseline_name = f"{args.baseline.name}{base_tta}"
         else:
             baseline_policy = random_policy(pool.layout.columns, 0)
             baseline_name = "random columns"

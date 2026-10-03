@@ -145,7 +145,7 @@ def test_queue_in_encoder_and_mirror_tta_produce_symmetric_choices():
     network = PolicyValueNet(LAYOUT, config).eval()
     board = np.stack([observation([(4, 0.06, 0.37), (6, 0.21, 0.35)], held=3, next_fruit=5)])
     flipped, _ = mirrored(board, np.array([0]), LAYOUT, AXIS)
-    tta = greedy_policy(network, torch.device("cpu"), mirror_tta=True)
+    tta = greedy_policy([network, network], torch.device("cpu"), mirror_tta=True)
     col = int(tta(board)[0])
     flipped_col = int(tta(flipped)[0])
     assert flipped_col == LAYOUT.columns - 1 - col

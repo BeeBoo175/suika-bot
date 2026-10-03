@@ -63,10 +63,14 @@ def default_model() -> Path:
     return REPO_ROOT / ".cache" / "models" / "imitation.pt"
 
 
-def split_games(data: ExpertData, seed: int) -> tuple[np.ndarray, np.ndarray]:
+def split_games(
+    data: ExpertData, seed: int, held_out_share: float = HELD_OUT_SHARE
+) -> tuple[np.ndarray, np.ndarray]:
     """Row indices of training and held-out examples, whole games on one side only."""
+    if held_out_share <= 0.0:
+        return np.arange(len(data.games), dtype=np.int64), np.empty(0, dtype=np.int64)
     games = np.unique(data.games)
-    held = np.random.default_rng(seed).permutation(games)[: int(len(games) * HELD_OUT_SHARE)]
+    held = np.random.default_rng(seed).permutation(games)[: int(len(games) * held_out_share)]
     is_held = np.isin(data.games, held)
     return np.flatnonzero(~is_held), np.flatnonzero(is_held)
 
@@ -126,11 +130,12 @@ def train(
     weight_decay: float = 1e-4,
     ema_decay: float = 0.0,
     warmup_epochs: int = 0,
+    held_out_share: float = HELD_OUT_SHARE,
 ) -> tuple[PolicyValueNet, dict]:
     config = config or NetworkConfig()
     torch.manual_seed(seed)
     device = pick_device()
-    train_rows, held_rows = split_games(data, seed)
+    train_rows, held_rows = split_games(data, seed, held_out_share)
     train_observations, train_columns = data.observations[train_rows], data.columns[train_rows]
     train_drops = data.drops[train_rows]
     flipped, flipped_columns = mirrored(
@@ -209,24 +214,30 @@ def train(
         if epoch > warmup_epochs:
             scheduler.step()
         eval_model = ema_network if ema_network is not None else network
-        report = evaluate(eval_model, held_x, held_y, batch, value_targets=held_v)
-        report["trainLoss"] = loss_sum / len(order)
-        if report["loss"] < best_loss:
-            best_loss = report["loss"]
-            best_state = {
-                key: val.detach().cpu().clone() for key, val in eval_model.state_dict().items()
-            }
-            best_report = dict(report)
-        val_note = f", value R2 {report['valueR2']:.3f}" if "valueR2" in report else ""
-        log.info(
-            SOURCE,
-            f"epoch {epoch}/{epochs}: train loss {report['trainLoss']:.3f}, held-out loss "
-            f"{report['loss']:.3f}, exact {report['accuracy']:.1%}, near {report['near']:.1%}, "
-            f"blunder>=5 {report['blunder']:.1%}, meanErr {report['meanErr']:.2f}{val_note}",
-        )
+        if len(held_rows) > 0:
+            report = evaluate(eval_model, held_x, held_y, batch, value_targets=held_v)
+            report["trainLoss"] = loss_sum / len(order)
+            if report["loss"] < best_loss:
+                best_loss = report["loss"]
+                best_state = {
+                    key: val.detach().cpu().clone() for key, val in eval_model.state_dict().items()
+                }
+                best_report = dict(report)
+            val_note = f", value R2 {report['valueR2']:.3f}" if "valueR2" in report else ""
+            log.info(
+                SOURCE,
+                f"epoch {epoch}/{epochs}: train loss {report['trainLoss']:.3f}, held-out loss "
+                f"{report['loss']:.3f}, exact {report['accuracy']:.1%}, near {report['near']:.1%}, "
+                f"blunder>=5 {report['blunder']:.1%}, meanErr {report['meanErr']:.2f}{val_note}",
+            )
+        else:
+            report = {"trainLoss": loss_sum / len(order)}
+            log.info(SOURCE, f"epoch {epoch}/{epochs}: train loss {report['trainLoss']:.3f}")
     if best_state is not None:
         network.load_state_dict(best_state)
         report = best_report
+    elif ema_network is not None:
+        network.load_state_dict(ema_network.state_dict())
     return network, report
 
 
@@ -251,6 +262,7 @@ def main() -> None:
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--ema-decay", type=float, default=0.0)
     parser.add_argument("--warmup-epochs", type=int, default=0)
+    parser.add_argument("--held-out-share", type=float, default=HELD_OUT_SHARE)
     parser.add_argument("--width", type=int, default=64)
     parser.add_argument("--layers", type=int, default=2)
     parser.add_argument("--heads", type=int, default=4)
@@ -287,6 +299,7 @@ def main() -> None:
         weight_decay=args.weight_decay,
         ema_decay=args.ema_decay,
         warmup_epochs=args.warmup_epochs,
+        held_out_share=args.held_out_share,
     )
     output = args.output or default_model()
     save_network(network, output, {"heldOut": report, "seed": args.seed})
