@@ -1,8 +1,10 @@
 import type { GameObservation, RapierProbe } from "@suika/extractor";
+import { Autoplayer } from "./autoplay";
 import { OverlaySurface } from "./canvas";
 import { DropAdvice, DropAdvisor } from "./drop-advisor";
 import { buildGuide } from "./frame";
 import { GameSession } from "./game-session";
+import type { GameInput } from "./input";
 import { ControlPanel } from "./panel";
 import { buildPanelModel, OverlayPhase } from "./panel-model";
 import { drawGuide } from "./renderer";
@@ -16,8 +18,10 @@ export interface OverlayParts {
   readonly now: () => number;
   readonly pageVisible: () => boolean;
   /** The model that advises drops; null when the overlay only shows the live game. */
-  readonly advisor: Pick<DropAdvisor, "advise"> | null;
+  readonly advisor: Pick<DropAdvisor, "advise" | "modelLoaded"> | null;
   readonly session: GameSession;
+  readonly autoplayer?: Autoplayer;
+  readonly input?: GameInput;
   readonly panel: Pick<ControlPanel, "update">;
   readonly surface: Pick<OverlaySurface, "context" | "viewport" | "clear">;
   /** Sends one diagnostic line to the development log, when one is configured. */
@@ -68,6 +72,20 @@ export class OverlayLoop {
     }
     const live = session.over ? null : observation;
     const advice = live && parts.advisor ? parts.advisor.advise(live) : null;
+    if (parts.autoplayer && parts.input) {
+      const action = parts.autoplayer.decide({
+        advice,
+        now: parts.now(),
+        lastStepAt: parts.probe.lastStepAt,
+        pageVisible: parts.pageVisible(),
+      });
+      if (action?.kind === "drop" && live) {
+        const guide = buildGuide({ x: action.worldX }, live.mapping);
+        parts.input.drop(guide.x, (guide.top + guide.bottom) / 2);
+      } else if (action?.kind === "restart") {
+        void parts.input.restart();
+      }
+    }
     const phase: OverlayPhase = session.over ? "game-over" : this.phase(observation);
     this.updatePanel(phase, live, advice);
     this.updateGuide(live, advice);
@@ -88,7 +106,14 @@ export class OverlayLoop {
   }
 
   private updatePanel(phase: OverlayPhase, observation: GameObservation | null, advice: DropAdvice | null): void {
-    const model = buildPanelModel(phase, observation, this.parts.advisor !== null, advice);
+    const controls = this.parts.autoplayer
+      ? {
+          autoplay: (this.parts.autoplayer.isEnabled ? "on" : "off") as "on" | "off",
+          autoRestart: (this.parts.autoplayer.autoRestart ? "on" : "off") as "on" | "off",
+          modelLoaded: this.parts.advisor?.modelLoaded ?? false,
+        }
+      : undefined;
+    const model = buildPanelModel(phase, observation, this.parts.advisor !== null, advice, controls);
     const panelKey = JSON.stringify(model);
     if (panelKey !== this.lastPanelKey) {
       this.lastPanelKey = panelKey;

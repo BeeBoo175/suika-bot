@@ -2,6 +2,8 @@ export * from "./page-elements";
 export * from "./palette";
 export * from "./drop-advisor";
 export * from "./onnx-advisor";
+export * from "./input";
+export * from "./autoplay";
 export * from "./panel-model";
 export * from "./panel";
 export * from "./frame";

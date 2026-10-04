@@ -3,6 +3,8 @@ import type { GameObservation } from "@suika/extractor";
 /** Where the advisor would release the held fruit, in world units. */
 export interface DropAdvice {
   readonly x: number;
+  /** Optional board signature identifying which settled board this advice was computed for. */
+  readonly signature?: string;
 }
 
 /**
@@ -12,5 +14,7 @@ export interface DropAdvice {
 export interface DropAdvisor {
   /** Advice for this board, or null while the advisor has none for it yet. */
   advise(observation: GameObservation): DropAdvice | null;
+  /** True once a model is loaded and ready; undefined for stateless advisors. */
+  readonly modelLoaded?: boolean;
   dispose(): void;
 }

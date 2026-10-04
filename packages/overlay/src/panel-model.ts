@@ -17,6 +17,8 @@ export type OverlayPhase =
   | "game-over"
   | "watching";
 
+export type ToggleState = "on" | "off";
+
 export interface PanelModel {
   /** What the overlay is doing or waiting for; null when advice for the current board is shown. */
   readonly status: string | null;
@@ -24,6 +26,9 @@ export interface PanelModel {
   readonly lines: readonly string[];
   /** How close the pile's top is to the danger line, 0 to 1; null until the board is readable. */
   readonly pileHeight: number | null;
+  readonly autoplay?: ToggleState;
+  readonly autoRestart?: ToggleState;
+  readonly modelLoaded?: boolean;
 }
 
 const PHASE_TEXT: Record<Exclude<OverlayPhase, "watching">, string> = {
@@ -80,6 +85,11 @@ export function buildPanelModel(
   observation: GameObservation | null,
   hasAdvisor: boolean,
   advice: DropAdvice | null,
+  controls?: {
+    readonly autoplay: ToggleState;
+    readonly autoRestart: ToggleState;
+    readonly modelLoaded: boolean;
+  },
 ): PanelModel {
   const lines = observation ? liveLines(observation) : [];
   if (observation && advice) {
@@ -89,5 +99,6 @@ export function buildPanelModel(
     status: statusText(phase, hasAdvisor, advice),
     lines,
     pileHeight: observation ? pileHeightShare(observation) : null,
+    ...(controls ?? {}),
   };
 }

@@ -6,9 +6,11 @@ import {
   readCanvasRect,
 } from "@suika/extractor";
 import { RapierModule, useRapier } from "@suika/engine";
+import { Autoplayer } from "./autoplay";
 import { createOverlaySurface } from "./canvas";
 import { DropAdvisor } from "./drop-advisor";
 import { GameSession } from "./game-session";
+import { clickElementWithText, createWindowInput } from "./input";
 import { OverlayLoop } from "./overlay-loop";
 import { createControlPanel } from "./panel";
 
@@ -76,10 +78,24 @@ export async function startOverlay(window: OverlayWindow, options: OverlayOption
         .catch(() => undefined);
     }
   };
+  const autoplayer = new Autoplayer();
+  const input = createWindowInput({
+    dispatchEvent: (event) => window.dispatchEvent(event),
+    setTimeout: (handler, delay) => window.setTimeout(handler, delay),
+    clickText: (pattern) => clickElementWithText(window.document, pattern),
+  });
   const panel = createControlPanel(window.document, {
     onLoadModelFile: options.onLoadModelFile
       ? (bytes, name) => options.onLoadModelFile!(advisor, bytes, name)
       : undefined,
+    onToggleAutoplay: () => {
+      autoplayer.toggle();
+      loop.step();
+    },
+    onToggleAutoRestart: () => {
+      autoplayer.toggleAutoRestart();
+      loop.step();
+    },
   });
   const loop = new OverlayLoop({
     probe,
@@ -89,6 +105,8 @@ export async function startOverlay(window: OverlayWindow, options: OverlayOption
     pageVisible: () => !window.document.hidden,
     advisor,
     session: new GameSession(),
+    autoplayer,
+    input,
     panel,
     surface,
     postLog,

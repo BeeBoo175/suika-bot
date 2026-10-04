@@ -328,7 +328,7 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
           return;
         }
         const dropXs = sampleDropColumns(observation.held, columns);
-        latestAdvice = { x: dropXs[col]! };
+        latestAdvice = { x: dropXs[col]!, signature: key };
         latestHeld = observation.held;
       })
       .catch(() => undefined)

@@ -73,6 +73,29 @@ function createMeter(document: Document): { track: HTMLDivElement; fill: HTMLDiv
 export interface ControlPanelOptions {
   /** When set, adds a button to load an exported `.onnx` model directly from disk in-browser. */
   readonly onLoadModelFile?: (bytes: Uint8Array, fileName: string) => Promise<void>;
+  readonly onToggleAutoplay?: () => void;
+  readonly onToggleAutoRestart?: () => void;
+}
+
+function createToggleButton(document: Document, onClick: () => void): HTMLButtonElement {
+  const button = document.createElement("button");
+  button.type = "button";
+  applyStyle(button, {
+    width: "100%",
+    marginTop: "6px",
+    padding: "6px 8px",
+    border: "0",
+    borderRadius: "6px",
+    font: "inherit",
+    fontWeight: "700",
+    cursor: "pointer",
+    color: "#fff",
+  });
+  button.addEventListener("click", (event) => {
+    event.stopPropagation();
+    onClick();
+  });
+  return button;
 }
 
 function createModelButton(
@@ -119,15 +142,24 @@ function createModelButton(
   return wrap;
 }
 
-/** DOM panel: status text, the live game's numbers and the pile-height meter. */
+/** DOM panel: status text, the live game's numbers, pile-height meter and autoplay controls. */
 export function createControlPanel(document: Document, options: ControlPanelOptions = {}): ControlPanel {
   const panel = createPanelElement(document);
   const removeShield = shieldFromGame(document, panel);
   const text = document.createElement("div");
   const meter = createMeter(document);
   panel.append(text, meter.track);
-  if (options.onLoadModelFile) {
-    panel.append(createModelButton(document, options.onLoadModelFile));
+  const autoButton = options.onToggleAutoplay ? createToggleButton(document, options.onToggleAutoplay) : null;
+  const restartButton = options.onToggleAutoRestart ? createToggleButton(document, options.onToggleAutoRestart) : null;
+  const modelWrap = options.onLoadModelFile ? createModelButton(document, options.onLoadModelFile) : null;
+  if (autoButton) {
+    panel.append(autoButton);
+  }
+  if (restartButton) {
+    panel.append(restartButton);
+  }
+  if (modelWrap) {
+    panel.append(modelWrap);
   }
   document.body.appendChild(panel);
 
@@ -149,6 +181,19 @@ export function createControlPanel(document: Document, options: ControlPanelOpti
       meter.track.style.display = model.pileHeight === null ? "none" : "block";
       meter.fill.style.width = `${Math.max(level * 100, MIN_METER_PERCENT)}%`;
       meter.fill.style.background = dangerColor(level);
+      if (autoButton) {
+        const on = model.autoplay === "on";
+        autoButton.textContent = on ? "Autoplay: ON (click to stop)" : "Autoplay: OFF (click to start)";
+        applyStyle(autoButton, { background: on ? "#e0a030" : "#1f9d55" });
+      }
+      if (restartButton) {
+        const on = model.autoRestart === "on";
+        restartButton.textContent = on ? "Auto-restart: ON" : "Auto-restart: OFF";
+        applyStyle(restartButton, { background: on ? "#e0a030" : "#4a5a52" });
+      }
+      if (modelWrap) {
+        modelWrap.style.display = model.modelLoaded ? "none" : "flex";
+      }
     },
     destroy: () => {
       removeShield();
