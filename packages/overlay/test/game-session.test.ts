@@ -15,10 +15,10 @@ describe("game session", () => {
   it("reports a game ending once, then a new game starting once with a new id", () => {
     const session = new GameSession();
     session.update(1_000, 990, true, clock(1));
-    expect(session.update(3_000, 1_000, true, clock(3))).toMatchObject({ over: true, change: "ended" });
-    expect(session.update(3_100, 1_000, true, clock(4))).toMatchObject({ over: true, change: null });
-    const next = session.update(5_000, 4_990, true, clock(5));
-    expect(next).toMatchObject({ over: false, change: "started", gameId: "20261118-120005" });
+    expect(session.update(4_000, 1_000, true, clock(4))).toMatchObject({ over: true, change: "ended" });
+    expect(session.update(4_100, 1_000, true, clock(4))).toMatchObject({ over: true, change: null });
+    const next = session.update(6_000, 5_990, true, clock(6));
+    expect(next).toMatchObject({ over: false, change: "started", gameId: "20261118-120006" });
   });
 
   it("does not count a hidden tab as a game ending", () => {

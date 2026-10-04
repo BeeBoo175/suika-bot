@@ -62,4 +62,19 @@ describe("drop logger", () => {
     expect(nextGame?.id).toBe(1);
     expect(nextGame?.game).toBe("game-b");
   });
+
+  it("updates the pending turn in place instead of logging duplicate auto:false revisions", () => {
+    const logger = new DropLogger();
+    logger.reset("game-rev");
+    const obs = { ...observation(), held: FruitType.Strawberry, score: 230 };
+    expect(logger.observeAdvice(obs, { x: 0.2, signature: "sig-a", predictedGain: 3 }, 1_000)).toBeNull();
+    expect(logger.observeAdvice(obs, { x: 0.22, signature: "sig-b", predictedGain: 3 }, 1_200)).toBeNull();
+    logger.recordAutoDrop(0.22, 1_500);
+    const nextObs = { ...observation(), held: FruitType.Cherry, score: 233 };
+    const entry = logger.observeAdvice(nextObs, { x: 0.1, signature: "sig-c", predictedGain: 0 }, 2_800);
+    expect(entry?.id).toBe(1);
+    expect(entry?.x).toBe(0.22);
+    expect(entry?.auto).toBe(true);
+    expect(entry?.actualGain).toBe(3);
+  });
 });

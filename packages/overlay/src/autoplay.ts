@@ -22,15 +22,25 @@ function adviceKey(advice: DropAdvice): string {
   return advice.signature ?? advice.x.toFixed(4);
 }
 
+export interface AutoplayerOptions {
+  readonly enabled?: boolean;
+  readonly autoRestart?: boolean;
+}
+
 /** Turns advice into inputs: drops each recommendation once and restarts after game over. */
 export class Autoplayer {
-  private enabled = false;
-  private restartsGames = false;
+  private enabled: boolean;
+  private restartsGames: boolean;
   private lastDropSignature: string | null = null;
   private lastDropAt = -Infinity;
   private lastRestartAt = -Infinity;
   private watchedSignature: string | null = null;
   private watchedSince = 0;
+
+  constructor(options: AutoplayerOptions = {}) {
+    this.enabled = options.enabled ?? false;
+    this.restartsGames = options.autoRestart ?? false;
+  }
 
   get isEnabled(): boolean {
     return this.enabled;

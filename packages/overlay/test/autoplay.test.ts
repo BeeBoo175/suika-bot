@@ -30,4 +30,10 @@ describe("Autoplayer", () => {
     });
     expect(auto.isEnabled).toBe(true);
   });
+
+  it("honors initial enabled and autoRestart options", () => {
+    const auto = new Autoplayer({ enabled: true, autoRestart: true });
+    expect(auto.isEnabled).toBe(true);
+    expect(auto.autoRestart).toBe(true);
+  });
 });

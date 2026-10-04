@@ -11,13 +11,13 @@ export const DEFAULT_COLUMNS = 32;
 
 const CALM_LINEAR_LIMIT = 0.02;
 const CALM_ANGULAR_LIMIT = 4;
-const LIVE_CALM_LINEAR_LIMIT = 0.03;
+const LIVE_CALM_LINEAR_LIMIT = 0.015;
 const LIVE_CALM_ANGULAR_LIMIT = 4;
 const SPAWN_RELEASE_BAND = 0.005;
 const CALM_QUIET_STEPS = 30;
 const CALM_MAX_STEPS = 420;
 const STABLE_TICKS_REQUIRED = 3;
-const QUANTIZE_SCALE = 200;
+const QUANTIZE_SCALE = 80;
 const DEAD_SCORE = -1e6;
 
 // Matches learner/src/suika_learner/rollout.py RewardConfig defaults.

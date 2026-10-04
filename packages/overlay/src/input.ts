@@ -15,10 +15,8 @@ export interface GameInput {
   restart(): Promise<void>;
 }
 
-/** The game's reset key completes after an 800 ms hold; it only works while a game is running. */
-const RESTART_HOLD_MS = 1000;
-/** The game-over screen's New Game control, matched on its visible text. */
-export const NEW_GAME_PATTERN = /^\W*new\s*game\W*$/i;
+/** The game-over screen's restart control, matched on its visible text. */
+export const NEW_GAME_PATTERN = /^\W*(new\s*game|play\s*again|try\s*again)\W*$/i;
 const PANEL_SELECTOR = `#${PANEL_ID}`;
 
 function isVisible(element: HTMLElement): boolean {
@@ -71,7 +69,6 @@ export function clickElementWithText(document: Document, pattern: RegExp): boole
  * position at release, so a move followed by a release performs a drop at that x.
  */
 export function createWindowInput(target: InputTarget): GameInput {
-  let restarting = false;
   return {
     drop(screenX, screenY) {
       const init = { clientX: screenX, clientY: screenY, bubbles: true, button: 0 };
@@ -79,21 +76,9 @@ export function createWindowInput(target: InputTarget): GameInput {
       target.dispatchEvent(new PointerEvent("pointerup", init));
     },
     restart() {
-      if (restarting) {
-        return Promise.resolve();
-      }
-      if (target.clickText?.(NEW_GAME_PATTERN)) {
-        return Promise.resolve();
-      }
-      restarting = true;
-      target.dispatchEvent(new KeyboardEvent("keydown", { key: "r", bubbles: true }));
-      return new Promise((resolve) => {
-        target.setTimeout(() => {
-          target.dispatchEvent(new KeyboardEvent("keyup", { key: "r", bubbles: true }));
-          restarting = false;
-          resolve();
-        }, RESTART_HOLD_MS);
-      });
+      // Only click the visible game-over button; never hold "r", which resets a live running game.
+      target.clickText?.(NEW_GAME_PATTERN);
+      return Promise.resolve();
     },
   };
 }

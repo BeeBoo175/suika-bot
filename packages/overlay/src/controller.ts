@@ -43,6 +43,24 @@ export type OverlayWindow = Window & typeof globalThis & { [INSTANCE_KEY]?: Over
 
 /** Observation cadence; the game steps at 60 Hz but the panel only needs a few updates per second. */
 const TICK_MS = 60;
+const STORAGE_AUTOPLAY = "suikaBot.autoplay";
+const STORAGE_AUTO_RESTART = "suikaBot.autoRestart";
+
+function readFlag(window: OverlayWindow, key: string): boolean {
+  try {
+    return window.sessionStorage?.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeFlag(window: OverlayWindow, key: string, value: boolean): void {
+  try {
+    window.sessionStorage?.setItem(key, value ? "1" : "0");
+  } catch {
+    // Ignore storage errors on restricted origins.
+  }
+}
 
 /**
  * Starts the overlay on the current page. Running it again toggles the overlay off,
@@ -78,7 +96,10 @@ export async function startOverlay(window: OverlayWindow, options: OverlayOption
         .catch(() => undefined);
     }
   };
-  const autoplayer = new Autoplayer();
+  const autoplayer = new Autoplayer({
+    enabled: readFlag(window, STORAGE_AUTOPLAY),
+    autoRestart: readFlag(window, STORAGE_AUTO_RESTART),
+  });
   const input = createWindowInput({
     dispatchEvent: (event) => window.dispatchEvent(event),
     setTimeout: (handler, delay) => window.setTimeout(handler, delay),
@@ -89,11 +110,11 @@ export async function startOverlay(window: OverlayWindow, options: OverlayOption
       ? (bytes, name) => options.onLoadModelFile!(advisor, bytes, name)
       : undefined,
     onToggleAutoplay: () => {
-      autoplayer.toggle();
+      writeFlag(window, STORAGE_AUTOPLAY, autoplayer.toggle());
       loop.step();
     },
     onToggleAutoRestart: () => {
-      autoplayer.toggleAutoRestart();
+      writeFlag(window, STORAGE_AUTO_RESTART, autoplayer.toggleAutoRestart());
       loop.step();
     },
   });

@@ -1,5 +1,5 @@
 /** The game stops stepping its physics once it is over, so this much silence means game over. */
-export const GAME_OVER_SILENCE_MS = 900;
+export const GAME_OVER_SILENCE_MS = 2500;
 
 export function isGameOverSilence(lastStepAt: number | null, now: number): boolean {
   return lastStepAt !== null && now - lastStepAt > GAME_OVER_SILENCE_MS;

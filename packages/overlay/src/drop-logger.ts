@@ -33,11 +33,11 @@ export interface DropLogEntry {
 }
 
 interface PendingTurn {
-  readonly key: string;
+  key: string;
   readonly advisedAt: number;
   readonly held: string;
   readonly next: string;
-  readonly advice: DropAdvice;
+  advice: DropAdvice;
   readonly scoreBefore: number;
   readonly pile: PileSummary;
   auto: boolean;
@@ -88,14 +88,27 @@ export class DropLogger {
     if (this.pending && this.pending.key === key) {
       return null;
     }
+    const held = fruitName(observation.held);
+    const score = observation.score ?? 0;
+    if (
+      this.pending &&
+      !this.pending.auto &&
+      this.pending.held === held &&
+      this.pending.pile.total === observation.fruits.length &&
+      this.pending.scoreBefore === score
+    ) {
+      this.pending.key = key;
+      this.pending.advice = advice;
+      return null;
+    }
     const completed = this.pending ? this.buildEntry(this.pending, observation, now) : null;
     this.pending = {
       key,
       advisedAt: now,
-      held: fruitName(observation.held),
+      held,
       next: fruitName(observation.next),
       advice,
-      scoreBefore: observation.score ?? 0,
+      scoreBefore: score,
       pile: summarizePile(observation.fruits),
       auto: false,
     };
