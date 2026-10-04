@@ -299,7 +299,7 @@ def td_update_steps(
         gam_t = torch.from_numpy(batch.gamma_n).to(device, non_blocking=True)
 
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            next_v = target(next_t)[1].float()
+            next_v = target.forward_value(next_t).float()
             anchor_log_p = torch.log_softmax(anchor(obs_t)[0].float(), dim=-1)
         td_target = ret_t + gam_t * next_v
 

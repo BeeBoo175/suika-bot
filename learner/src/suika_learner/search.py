@@ -82,7 +82,7 @@ def _bag_expected_values(
     active_obs = expanded.reshape(-1, obs_size)[active_flat]
     rows = torch.from_numpy(active_obs).to(device, non_blocking=True)
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-        active_vals = network(rows)[1].float().cpu().numpy()
+        active_vals = network.forward_value(rows).float().cpu().numpy()
 
     values = np.zeros(count * bag_types, dtype=np.float32)
     values[active_flat] = active_vals

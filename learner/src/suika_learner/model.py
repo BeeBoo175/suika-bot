@@ -191,8 +191,24 @@ class PolicyValueNet(nn.Module):
             )
         self.value = nn.Linear(config.hidden, 1)
 
-    def forward(self, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """rows [B, observation_size] -> column logits [B, columns], value [B]."""
+    def _encode_board(
+        self, rows: torch.Tensor
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
         observation = split_observation(rows, self.layout)
         types = observation.types.clamp(0, TYPE_SLOTS - 1)
         held = observation.held.clamp(0, TYPE_SLOTS - 1)
@@ -275,6 +291,46 @@ class PolicyValueNet(nn.Module):
             dim=-1,
         )
         features = self.trunk(joined)
+        return (
+            features,
+            encoded_fruits,
+            raw_x,
+            raw_y,
+            fruit_r,
+            held_r,
+            types,
+            held,
+            nxt,
+            danger_alarm,
+            matches_held,
+            matches_next,
+            matches_chain,
+            present,
+        )
+
+    def forward_value(self, rows: torch.Tensor) -> torch.Tensor:
+        """Value-only pass: skips the 32-column raycast and column interaction head."""
+        features = self._encode_board(rows)[0]
+        return self.value(features).squeeze(-1)
+
+    def forward(self, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """rows [B, observation_size] -> column logits [B, columns], value [B]."""
+        (
+            features,
+            encoded_fruits,
+            raw_x,
+            raw_y,
+            fruit_r,
+            held_r,
+            types,
+            held,
+            nxt,
+            danger_alarm,
+            matches_held,
+            matches_next,
+            matches_chain,
+            present,
+        ) = self._encode_board(rows)
         column_logits = self._score_columns(
             features,
             encoded_fruits,
