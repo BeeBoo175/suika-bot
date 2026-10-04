@@ -2,6 +2,7 @@ import type { GameObservation, RapierProbe } from "@suika/extractor";
 import { Autoplayer } from "./autoplay";
 import { OverlaySurface } from "./canvas";
 import { DropAdvice, DropAdvisor } from "./drop-advisor";
+import { DropLogger } from "./drop-logger";
 import { buildGuide } from "./frame";
 import { GameSession } from "./game-session";
 import type { GameInput } from "./input";
@@ -38,6 +39,7 @@ export class OverlayLoop {
   private lastGuideKey = "";
   private lastPanelKey = "";
   private lastTickError = "";
+  private readonly dropLogger = new DropLogger();
 
   constructor(private readonly parts: OverlayParts) {}
 
@@ -62,26 +64,39 @@ export class OverlayLoop {
   private tick(): void {
     const { parts } = this;
     const observation = parts.observe();
-    const session = parts.session.update(parts.now(), parts.probe.lastStepAt, parts.pageVisible());
+    const now = parts.now();
+    const session = parts.session.update(now, parts.probe.lastStepAt, parts.pageVisible());
     if (session.change === "ended") {
+      const finalDrop = this.dropLogger.finish(observation, now);
+      if (finalDrop) {
+        parts.postLog(finalDrop);
+      }
       parts.postLog({ game: this.game, event: "game-over", score: observation?.score ?? null });
     }
     if (session.change === "started") {
       this.game = session.gameId;
+      this.dropLogger.reset(this.game);
       parts.postLog({ game: this.game, event: "game-start" });
     }
     const live = session.over ? null : observation;
     const advice = live && parts.advisor ? parts.advisor.advise(live) : null;
+    if (live) {
+      const completed = this.dropLogger.observeAdvice(live, advice, now);
+      if (completed) {
+        parts.postLog(completed);
+      }
+    }
     if (parts.autoplayer && parts.input) {
       const action = parts.autoplayer.decide({
         advice,
-        now: parts.now(),
+        now,
         lastStepAt: parts.probe.lastStepAt,
         pageVisible: parts.pageVisible(),
       });
       if (action?.kind === "drop" && live) {
         const guide = buildGuide({ x: action.worldX }, live.mapping);
         parts.input.drop(guide.x, (guide.top + guide.bottom) / 2);
+        this.dropLogger.recordAutoDrop(action.worldX, now);
       } else if (action?.kind === "restart") {
         void parts.input.restart();
       }

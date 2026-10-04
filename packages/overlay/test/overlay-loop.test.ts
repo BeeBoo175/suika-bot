@@ -119,4 +119,25 @@ describe("overlay loop", () => {
     loop.step();
     expect(panel.update).toHaveBeenCalledTimes(1);
   });
+
+  it("emits per-drop records with predicted and actual score gain", () => {
+    let obs = { ...observation(), held: FruitType.Cherry, score: 10 };
+    let advice: DropAdvice | null = { x: 0.12, signature: "sig-1", predictedGain: 1 };
+    const { loop, clock, logged } = fakeOverlay({
+      observe: () => obs,
+      advisor: { advise: () => advice },
+    });
+    loop.step();
+    clock.now += 500;
+    clock.lastStepAt = clock.now - 10;
+    obs = { ...observation(), held: FruitType.Grape, score: 11 };
+    advice = { x: 0.2, signature: "sig-2", predictedGain: 6 };
+    loop.step();
+    const dropLogs = logged.filter((line) => "predictedGain" in line) as {
+      predictedGain?: number;
+      actualGain?: number;
+    }[];
+    expect(dropLogs).toHaveLength(1);
+    expect(dropLogs[0]).toMatchObject({ predictedGain: 1, actualGain: 1 });
+  });
 });

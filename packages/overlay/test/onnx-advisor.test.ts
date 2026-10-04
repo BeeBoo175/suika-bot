@@ -36,7 +36,9 @@ describe("in-browser ONNX advisor", () => {
       dispose() {},
     };
     const obs = observation();
-    const col = await chooseColumnInBrowser(session, obs, 32, 0);
-    expect(col).toBe(19);
+    const choice = await chooseColumnInBrowser(session, obs, 32, 0);
+    expect(choice.col).toBe(19);
+    expect(choice.predictedGain).toBe(0);
+    expect(choice.branches).toBe(0);
   });
 });

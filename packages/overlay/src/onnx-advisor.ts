@@ -1,7 +1,7 @@
 import { FruitType, sampleDropColumns } from "@suika/core";
 import { atRest, RealGame } from "@suika/engine";
 import type { GameObservation } from "@suika/extractor";
-import type { DropAdvice, DropAdvisor } from "./drop-advisor";
+import type { DropAdvice, DropAdvisor, DropCandidateSummary } from "./drop-advisor";
 
 export const MAX_FRUITS = 64;
 export const FRUIT_FIELDS = 3;
@@ -174,6 +174,14 @@ async function createOrtSession(bytes: Uint8Array, wasmPaths: string): Promise<O
   };
 }
 
+export interface BrowserChoice {
+  readonly col: number;
+  readonly predictedGain: number;
+  readonly value: number;
+  readonly branches: number;
+  readonly best: readonly DropCandidateSummary[];
+}
+
 /**
  * Picks the best column for `observation` using the loaded ONNX session and optional in-browser
  * 1-ply Rapier physics lookahead over the top-K policy columns.
@@ -183,14 +191,20 @@ export async function chooseColumnInBrowser(
   observation: GameObservation,
   columns: number,
   searchTopK: number,
-): Promise<number> {
+): Promise<BrowserChoice> {
   const held = observation.held;
   const next = observation.next ?? FruitType.Cherry;
   const rootRow = encodeObservation(observation.fruits, held, next);
-  const { logits } = await session.run(rootRow, 1);
+  const { logits, values: rootValues } = await session.run(rootRow, 1);
 
   if (searchTopK <= 0) {
-    return topKIndices(logits, 1)[0]!;
+    return {
+      col: topKIndices(logits, 1)[0]!,
+      predictedGain: 0,
+      value: rootValues[0] ?? 0,
+      branches: 0,
+      best: [],
+    };
   }
 
   const candidates = topKIndices(logits, searchTopK);
@@ -232,7 +246,13 @@ export async function chooseColumnInBrowser(
     }
   }
   if (aliveIndices.length === 0) {
-    return candidates[0]!;
+    return {
+      col: candidates[0]!,
+      predictedGain: sims[0]?.scoreGain ?? 0,
+      value: DEAD_SCORE,
+      branches: sims.length,
+      best: [],
+    };
   }
 
   // Evaluate E_{future ~ uniform(1..5)}[V(afterstate)] in one batched ONNX call.
@@ -247,8 +267,13 @@ export async function chooseColumnInBrowser(
   }
   const { values } = await session.run(batchObs, batchCount);
 
-  let bestCol = candidates[0]!;
-  let bestScore = -Infinity;
+  const ranked: {
+    readonly col: number;
+    readonly x: number;
+    readonly score: number;
+    readonly value: number;
+    readonly gain: number;
+  }[] = [];
   for (let idx = 0; idx < aliveIndices.length; idx += 1) {
     const sim = sims[aliveIndices[idx]!]!;
     let expectedVal = 0;
@@ -259,16 +284,25 @@ export async function chooseColumnInBrowser(
     const clutter = Math.max(sim.fruitCount - CLUTTER_THRESHOLD, 0) * CLUTTER_PENALTY;
     const stepReward = (1.0 + SCORE_WEIGHT * sim.scoreGain - clutter) * REWARD_SCALE;
     const total = stepReward + DISCOUNT * expectedVal + PRIOR_WEIGHT * logProbs[sim.col]!;
-    if (total > bestScore) {
-      bestScore = total;
-      bestCol = sim.col;
-    }
+    ranked.push({
+      col: sim.col,
+      x: dropXs[sim.col]!,
+      score: total,
+      value: expectedVal,
+      gain: sim.scoreGain,
+    });
   }
+  ranked.sort((a, b) => b.score - a.score);
+  const winner = ranked[0]!;
 
-  // Keep dead-branch penalty reference consistent if all branches died (handled above).
   void DEATH_PENALTY;
-  void DEAD_SCORE;
-  return bestCol;
+  return {
+    col: winner.col,
+    predictedGain: winner.gain,
+    value: winner.value,
+    branches: sims.length,
+    best: ranked.slice(0, 3).map(({ x, score, gain }) => ({ x, score, gain })),
+  };
 }
 
 /**
@@ -322,13 +356,22 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
     }
     inFlight = true;
     requestedKey = key;
+    const startedAt = window.performance.now();
     void chooseColumnInBrowser(active, observation, columns, searchTopK)
-      .then((col) => {
+      .then((choice) => {
         if (disposed) {
           return;
         }
         const dropXs = sampleDropColumns(observation.held, columns);
-        latestAdvice = { x: dropXs[col]!, signature: key };
+        latestAdvice = {
+          x: dropXs[choice.col]!,
+          signature: key,
+          predictedGain: choice.predictedGain,
+          value: choice.value,
+          thinkMs: Math.round((window.performance.now() - startedAt) * 10) / 10,
+          branches: choice.branches,
+          best: choice.best,
+        };
         latestHeld = observation.held;
       })
       .catch(() => undefined)

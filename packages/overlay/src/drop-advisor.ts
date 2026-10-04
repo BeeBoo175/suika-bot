@@ -1,10 +1,26 @@
 import type { GameObservation } from "@suika/extractor";
 
+export interface DropCandidateSummary {
+  readonly x: number;
+  readonly score: number;
+  readonly gain: number;
+}
+
 /** Where the advisor would release the held fruit, in world units. */
 export interface DropAdvice {
   readonly x: number;
   /** Optional board signature identifying which settled board this advice was computed for. */
   readonly signature?: string;
+  /** Predicted merge score gain from the advisor's physics lookahead, when available. */
+  readonly predictedGain?: number;
+  /** Expected afterstate value estimated by the model, when available. */
+  readonly value?: number;
+  /** Wall-clock milliseconds spent computing this advice. */
+  readonly thinkMs?: number;
+  /** Number of 1-ply candidate columns evaluated with physics lookahead. */
+  readonly branches?: number;
+  /** Top candidate columns ranked by total evaluation score. */
+  readonly best?: readonly DropCandidateSummary[];
 }
 
 /**
