@@ -599,9 +599,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                     )
                 else:
                     no_gain += 1
-                live_view.record_evaluation(
-                    r, summarise(recs, len(eval_seeds)), improved, no_gain
-                )
+                live_view.record_evaluation(r, summarise(recs, len(eval_seeds)), improved, no_gain)
                 log.info(
                     SOURCE,
                     describe(f"round {r} (1-ply)", recs)

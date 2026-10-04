@@ -15,6 +15,8 @@ PAIRWISE_EDGE_FEATURES = 10
 LARGE_FRUIT_TIER = 5
 CONTACT_SHARPNESS = 40.0
 SPLIT_PAIR_MIN_DX = 0.35
+# Fixed active-fruit cap during ONNX export; live Suika boards never exceed ~30 fruits.
+ONNX_ACTIVE_FRUITS = 40
 
 
 def build_pairwise_features(
@@ -45,14 +47,10 @@ def build_pairwise_features(
     next_tier_down = (type_i == type_j + 1).float()
 
     # Fruit i is buried under j when j is strictly larger, sits above i (smaller y), and overlaps x.
-    buried_under = (
-        (type_j > type_i) & (dy_raw < 0.0) & (dx_raw.abs() < radii_sum)
-    ).float()
+    buried_under = ((type_j > type_i) & (dy_raw < 0.0) & (dx_raw.abs() < radii_sum)).float()
     # Two large same-tier fruits separated horizontally across the container.
     split_large_pair = (
-        (type_i == type_j)
-        & (type_i >= LARGE_FRUIT_TIER)
-        & (dx_norm.abs() > SPLIT_PAIR_MIN_DX)
+        (type_i == type_j) & (type_i >= LARGE_FRUIT_TIER) & (dx_norm.abs() > SPLIT_PAIR_MIN_DX)
     ).float()
 
     # Mask out self-pairs and any pair touching an empty slot.
@@ -182,11 +180,14 @@ class PairwiseBoardEncoder(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns (encoded_board [B, W], encoded_fruits [B, M, W])."""
         batch, max_fruits, width = fruit_tokens.shape
-        occupied_slots = (~empty).any(dim=0).nonzero(as_tuple=False)
-        if occupied_slots.numel() == 0:
-            active = 1
+        if torch.onnx.is_in_onnx_export():
+            active = min(max_fruits, ONNX_ACTIVE_FRUITS)
         else:
-            active = int(occupied_slots[-1].item()) + 1
+            occupied_slots = (~empty).any(dim=0).nonzero(as_tuple=False)
+            if occupied_slots.numel() == 0:
+                active = 1
+            else:
+                active = int(occupied_slots[-1].item()) + 1
 
         active_fruits = fruit_tokens[:, :active]
         active_empty = empty[:, :active]
@@ -205,8 +206,7 @@ class PairwiseBoardEncoder(nn.Module):
         edge_val = self.edge_value(edge_feats) if self.edge_value is not None else None
 
         # Pad attention bias by 1 along both axes for the leading board token.
-        attn_bias = fruit_bias.new_zeros(batch, self.heads, 1 + active, 1 + active)
-        attn_bias[:, :, 1:, 1:] = fruit_bias
+        attn_bias = nn.functional.pad(fruit_bias, (1, 0, 1, 0))
 
         tokens = torch.cat([board_token, active_fruits], dim=1)
         padding = torch.cat([torch.zeros_like(active_empty[:, :1]), active_empty], dim=1)
@@ -218,6 +218,6 @@ class PairwiseBoardEncoder(nn.Module):
         if active == max_fruits:
             encoded_fruits = tokens[:, 1:]
         else:
-            encoded_fruits = fruit_tokens.new_zeros(batch, max_fruits, width)
-            encoded_fruits[:, :active] = tokens[:, 1:]
+            pad_tail = fruit_tokens.new_zeros(batch, max_fruits - active, width)
+            encoded_fruits = torch.cat([tokens[:, 1:], pad_tail], dim=1)
         return encoded_board, encoded_fruits

@@ -167,9 +167,7 @@ def train(
     )
     network = PolicyValueNet(data.layout, config).to(device)
     ema_network = copy.deepcopy(network).eval() if ema_decay > 0.0 else None
-    optimizer = torch.optim.AdamW(
-        network.parameters(), lr=learning_rate, weight_decay=weight_decay
-    )
+    optimizer = torch.optim.AdamW(network.parameters(), lr=learning_rate, weight_decay=weight_decay)
     cosine_epochs = max(epochs - warmup_epochs, 1)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=cosine_epochs, eta_min=learning_rate * 0.02

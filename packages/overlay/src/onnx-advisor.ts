@@ -1,0 +1,371 @@
+import { FruitType, sampleDropColumns } from "@suika/core";
+import { atRest, RealGame } from "@suika/engine";
+import type { GameObservation } from "@suika/extractor";
+import type { DropAdvice, DropAdvisor } from "./drop-advisor";
+
+export const MAX_FRUITS = 64;
+export const FRUIT_FIELDS = 3;
+export const BAG_TYPES = 5;
+export const OBSERVATION_SIZE = MAX_FRUITS * FRUIT_FIELDS + 2 + BAG_TYPES;
+export const DEFAULT_COLUMNS = 32;
+
+const CALM_LINEAR_LIMIT = 0.02;
+const CALM_ANGULAR_LIMIT = 4;
+const CALM_QUIET_STEPS = 30;
+const CALM_MAX_STEPS = 420;
+const STABLE_TICKS_REQUIRED = 2;
+const QUANTIZE_SCALE = 200;
+const DEAD_SCORE = -1e6;
+
+// Matches learner/src/suika_learner/rollout.py RewardConfig defaults.
+const SCORE_WEIGHT = 0.004;
+const CLUTTER_THRESHOLD = 10;
+const CLUTTER_PENALTY = 0.02;
+const DEATH_PENALTY = 5.0;
+const REWARD_SCALE = 0.1;
+const DISCOUNT = 0.99;
+const PRIOR_WEIGHT = 0.02;
+const DEFAULT_ORT_CDN = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
+
+export interface OnnxInferenceSession {
+  run(observation: Float32Array, batch: number): Promise<{ logits: Float32Array; values: Float32Array }>;
+  dispose(): void;
+}
+
+export interface OnnxAdvisorOptions {
+  /** Number of top policy columns to verify with in-browser Rapier 1-ply lookahead (0 = pure 0-ply). */
+  readonly searchTopK?: number;
+  readonly columns?: number;
+  /** Optional URL to auto-fetch a .onnx model file (used in dev mode). */
+  readonly modelUrl?: string;
+  /** Optional base URL for onnxruntime-web .wasm assets; defaults to jsDelivr CDN. */
+  readonly wasmPaths?: string;
+  /** Injected session factory for unit tests. */
+  readonly createSession?: (bytes: Uint8Array) => Promise<OnnxInferenceSession>;
+}
+
+export interface OnnxDropAdvisor extends DropAdvisor {
+  loadModelBytes(bytes: Uint8Array): Promise<void>;
+  readonly modelLoaded: boolean;
+}
+
+export function encodeObservation(
+  fruits: readonly { readonly type: number; readonly x: number; readonly y: number }[],
+  held: number,
+  next: number,
+  bag: readonly number[] = [2, 2, 2, 2, 2],
+): Float32Array {
+  const row = new Float32Array(OBSERVATION_SIZE);
+  const sorted = [...fruits].sort((a, b) => b.y - a.y).slice(0, MAX_FRUITS);
+  for (let i = 0; i < sorted.length; i += 1) {
+    const f = sorted[i]!;
+    row[i * FRUIT_FIELDS] = f.type;
+    row[i * FRUIT_FIELDS + 1] = f.x;
+    row[i * FRUIT_FIELDS + 2] = f.y;
+  }
+  const tail = MAX_FRUITS * FRUIT_FIELDS;
+  row[tail] = held;
+  row[tail + 1] = next;
+  for (let i = 0; i < BAG_TYPES; i += 1) {
+    row[tail + 2 + i] = bag[i] ?? 2;
+  }
+  return row;
+}
+
+function boardFingerprint(observation: GameObservation): string {
+  const parts = observation.fruits
+    .map((fruit) => `${fruit.type}:${Math.round(fruit.x * QUANTIZE_SCALE)},${Math.round(fruit.y * QUANTIZE_SCALE)}`)
+    .sort();
+  return `${observation.held}|${observation.next ?? 0}|${parts.join(";")}`;
+}
+
+function topKIndices(logits: Float32Array, k: number): number[] {
+  const indices = Array.from({ length: logits.length }, (_, i) => i);
+  indices.sort((a, b) => logits[b]! - logits[a]!);
+  return indices.slice(0, Math.max(1, Math.min(k, logits.length)));
+}
+
+function logSoftmax(logits: Float32Array): Float32Array {
+  let max = -Infinity;
+  for (let i = 0; i < logits.length; i += 1) {
+    if (logits[i]! > max) {
+      max = logits[i]!;
+    }
+  }
+  let sumExp = 0;
+  for (let i = 0; i < logits.length; i += 1) {
+    sumExp += Math.exp(logits[i]! - max);
+  }
+  const logZ = max + Math.log(Math.max(sumExp, 1e-12));
+  const out = new Float32Array(logits.length);
+  for (let i = 0; i < logits.length; i += 1) {
+    out[i] = logits[i]! - logZ;
+  }
+  return out;
+}
+
+function stepUntilCalm(game: RealGame): void {
+  let quiet = 0;
+  for (let steps = 0; steps < CALM_MAX_STEPS && quiet < CALM_QUIET_STEPS && !game.isDead; steps += 1) {
+    game.step();
+    quiet = game.isCalm(CALM_LINEAR_LIMIT, CALM_ANGULAR_LIMIT) ? quiet + 1 : 0;
+  }
+}
+
+interface OrtGlobal {
+  readonly env: { wasm: { wasmPaths: string; numThreads: number } };
+  readonly Tensor: new (type: string, data: Float32Array, dims: readonly number[]) => unknown;
+  readonly InferenceSession: {
+    create(
+      bytes: Uint8Array,
+      options: { executionProviders: readonly string[] },
+    ): Promise<{
+      run(feeds: Record<string, unknown>): Promise<Record<string, { data: Float32Array }>>;
+      release(): Promise<void>;
+    }>;
+  };
+}
+
+function loadOrtScript(wasmPaths: string): Promise<OrtGlobal> {
+  const win = window as unknown as { ort?: OrtGlobal };
+  if (win.ort) {
+    return Promise.resolve(win.ort);
+  }
+  return new Promise((resolve, reject) => {
+    const script = window.document.createElement("script");
+    script.src = `${wasmPaths}ort.min.js`;
+    script.onload = () => {
+      if (win.ort) {
+        resolve(win.ort);
+      } else {
+        reject(new Error("onnxruntime-web loaded without global ort"));
+      }
+    };
+    script.onerror = () => reject(new Error(`failed to load ${script.src}`));
+    window.document.head.appendChild(script);
+  });
+}
+
+async function createOrtSession(bytes: Uint8Array, wasmPaths: string): Promise<OnnxInferenceSession> {
+  const ort = await loadOrtScript(wasmPaths);
+  ort.env.wasm.wasmPaths = wasmPaths;
+  ort.env.wasm.numThreads = 1;
+  let session: Awaited<ReturnType<OrtGlobal["InferenceSession"]["create"]>>;
+  try {
+    session = await ort.InferenceSession.create(bytes, {
+      executionProviders: ["webgpu", "wasm"],
+    });
+  } catch {
+    session = await ort.InferenceSession.create(bytes, {
+      executionProviders: ["wasm"],
+    });
+  }
+  return {
+    async run(observation: Float32Array, batch: number) {
+      const tensor = new ort.Tensor("float32", observation, [batch, OBSERVATION_SIZE]);
+      const outputs = await session.run({ observation: tensor });
+      const logits = outputs["logits"]!.data;
+      const values = outputs["value"]!.data;
+      return { logits, values };
+    },
+    dispose() {
+      void session.release();
+    },
+  };
+}
+
+/**
+ * Picks the best column for `observation` using the loaded ONNX session and optional in-browser
+ * 1-ply Rapier physics lookahead over the top-K policy columns.
+ */
+export async function chooseColumnInBrowser(
+  session: OnnxInferenceSession,
+  observation: GameObservation,
+  columns: number,
+  searchTopK: number,
+): Promise<number> {
+  const held = observation.held;
+  const next = observation.next ?? FruitType.Cherry;
+  const rootRow = encodeObservation(observation.fruits, held, next);
+  const { logits } = await session.run(rootRow, 1);
+
+  if (searchTopK <= 0) {
+    return topKIndices(logits, 1)[0]!;
+  }
+
+  const candidates = topKIndices(logits, searchTopK);
+  const logProbs = logSoftmax(logits);
+  const dropXs = sampleDropColumns(held, columns);
+  const baseRest = atRest(observation.fruits);
+
+  interface CandidateSim {
+    readonly col: number;
+    readonly dead: boolean;
+    readonly scoreGain: number;
+    readonly fruitCount: number;
+    readonly afterFruits: readonly { readonly type: number; readonly x: number; readonly y: number }[];
+  }
+
+  const sims: CandidateSim[] = [];
+  for (const col of candidates) {
+    const sim = new RealGame(baseRest);
+    try {
+      sim.drop(held, dropXs[col]!);
+      stepUntilCalm(sim);
+      const afterFruits = sim.snapshot();
+      sims.push({
+        col,
+        dead: sim.isDead,
+        scoreGain: sim.score,
+        fruitCount: afterFruits.length,
+        afterFruits,
+      });
+    } finally {
+      sim.dispose();
+    }
+  }
+
+  const aliveIndices: number[] = [];
+  for (let i = 0; i < sims.length; i += 1) {
+    if (!sims[i]!.dead) {
+      aliveIndices.push(i);
+    }
+  }
+  if (aliveIndices.length === 0) {
+    return candidates[0]!;
+  }
+
+  // Evaluate E_{future ~ uniform(1..5)}[V(afterstate)] in one batched ONNX call.
+  const batchCount = aliveIndices.length * BAG_TYPES;
+  const batchObs = new Float32Array(batchCount * OBSERVATION_SIZE);
+  for (let idx = 0; idx < aliveIndices.length; idx += 1) {
+    const sim = sims[aliveIndices[idx]!]!;
+    for (let nextFruit = 1; nextFruit <= BAG_TYPES; nextFruit += 1) {
+      const row = encodeObservation(sim.afterFruits, next, nextFruit);
+      batchObs.set(row, (idx * BAG_TYPES + (nextFruit - 1)) * OBSERVATION_SIZE);
+    }
+  }
+  const { values } = await session.run(batchObs, batchCount);
+
+  let bestCol = candidates[0]!;
+  let bestScore = -Infinity;
+  for (let idx = 0; idx < aliveIndices.length; idx += 1) {
+    const sim = sims[aliveIndices[idx]!]!;
+    let expectedVal = 0;
+    for (let f = 0; f < BAG_TYPES; f += 1) {
+      expectedVal += values[idx * BAG_TYPES + f]!;
+    }
+    expectedVal /= BAG_TYPES;
+    const clutter = Math.max(sim.fruitCount - CLUTTER_THRESHOLD, 0) * CLUTTER_PENALTY;
+    const stepReward = (1.0 + SCORE_WEIGHT * sim.scoreGain - clutter) * REWARD_SCALE;
+    const total = stepReward + DISCOUNT * expectedVal + PRIOR_WEIGHT * logProbs[sim.col]!;
+    if (total > bestScore) {
+      bestScore = total;
+      bestCol = sim.col;
+    }
+  }
+
+  // Keep dead-branch penalty reference consistent if all branches died (handled above).
+  void DEATH_PENALTY;
+  void DEAD_SCORE;
+  return bestCol;
+}
+
+/**
+ * 100% in-browser DropAdvisor backed by ONNX Runtime Web (WebGPU/WASM) and suika.world's own
+ * Rapier physics engine. Zero Python server or external backend required.
+ */
+export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDropAdvisor {
+  const columns = options.columns ?? DEFAULT_COLUMNS;
+  const searchTopK = options.searchTopK ?? 8;
+  const wasmPaths = options.wasmPaths ?? DEFAULT_ORT_CDN;
+  const buildSession = options.createSession ?? ((bytes: Uint8Array) => createOrtSession(bytes, wasmPaths));
+
+  let session: OnnxInferenceSession | null = null;
+  let disposed = false;
+  let lastSeenKey = "";
+  let stableTicks = 0;
+  let requestedKey = "";
+  let inFlight = false;
+  let latestAdvice: DropAdvice | null = null;
+  let latestHeld = -1;
+
+  async function loadModelBytes(bytes: Uint8Array): Promise<void> {
+    const nextSession = await buildSession(bytes);
+    if (disposed) {
+      nextSession.dispose();
+      return;
+    }
+    session?.dispose();
+    session = nextSession;
+    requestedKey = "";
+    latestAdvice = null;
+  }
+
+  if (options.modelUrl) {
+    void window
+      .fetch(options.modelUrl)
+      .then((response) => (response.ok ? response.arrayBuffer() : null))
+      .then((buffer) => {
+        if (buffer && !disposed) {
+          return loadModelBytes(new Uint8Array(buffer));
+        }
+        return undefined;
+      })
+      .catch(() => undefined);
+  }
+
+  function evaluateAsync(key: string, observation: GameObservation): void {
+    const active = session;
+    if (!active) {
+      return;
+    }
+    inFlight = true;
+    requestedKey = key;
+    void chooseColumnInBrowser(active, observation, columns, searchTopK)
+      .then((col) => {
+        if (disposed) {
+          return;
+        }
+        const dropXs = sampleDropColumns(observation.held, columns);
+        latestAdvice = { x: dropXs[col]! };
+        latestHeld = observation.held;
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        inFlight = false;
+      });
+  }
+
+  return {
+    get modelLoaded() {
+      return session !== null;
+    },
+    loadModelBytes,
+    advise(observation: GameObservation): DropAdvice | null {
+      if (!session) {
+        return null;
+      }
+      const key = boardFingerprint(observation);
+      if (key === lastSeenKey) {
+        stableTicks += 1;
+      } else {
+        lastSeenKey = key;
+        stableTicks = 1;
+        if (observation.held !== latestHeld) {
+          latestAdvice = null;
+        }
+      }
+      if (!inFlight && stableTicks >= STABLE_TICKS_REQUIRED && key !== requestedKey) {
+        evaluateAsync(key, observation);
+      }
+      return latestAdvice;
+    },
+    dispose(): void {
+      disposed = true;
+      latestAdvice = null;
+      session?.dispose();
+      session = null;
+    },
+  };
+}

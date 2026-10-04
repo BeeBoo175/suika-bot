@@ -18,6 +18,8 @@ const origin = `http://localhost:${port}`;
 
 /** Decisions the overlay reports land here, one JSON line each; the folder is git-ignored. */
 const logDirectory = resolve(import.meta.dirname, "../../../logs");
+const modelPath = resolve(import.meta.dirname, "../../../.cache/models/suika-model.onnx");
+const ortDistDirectory = resolve(import.meta.dirname, "../../../node_modules/onnxruntime-web/dist");
 
 async function readBody(request: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
@@ -52,7 +54,33 @@ const server = createServer(async (request, response) => {
         "content-type": "text/javascript; charset=utf-8",
         "cache-control": "no-store",
       });
-      response.end(`window.__suikaLogUrl=${JSON.stringify(`${origin}/log`)};\n${script}`);
+      response.end(
+        `window.__suikaLogUrl=${JSON.stringify(`${origin}/log`)};\n` +
+          `window.__suikaModelUrl=${JSON.stringify(`${origin}/model.onnx`)};\n` +
+          `window.__suikaWasmPaths=${JSON.stringify(`${origin}/ort/`)};\n${script}`,
+      );
+      return;
+    }
+    if (path === "/model.onnx") {
+      const bytes = await readFile(modelPath);
+      response.writeHead(200, {
+        ...CORS,
+        "content-type": "application/octet-stream",
+        "cache-control": "no-store",
+      });
+      response.end(bytes);
+      return;
+    }
+    if (path.startsWith("/ort/")) {
+      const file = path.slice("/ort/".length);
+      if (file.includes("/") || file.includes("\\") || file.includes("..")) {
+        response.writeHead(400, CORS).end("Invalid asset path");
+        return;
+      }
+      const bytes = await readFile(resolve(ortDistDirectory, file));
+      const contentType = file.endsWith(".wasm") ? "application/wasm" : "text/javascript; charset=utf-8";
+      response.writeHead(200, { ...CORS, "content-type": contentType });
+      response.end(bytes);
       return;
     }
     if (path === "/log" && request.method === "POST") {

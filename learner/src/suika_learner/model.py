@@ -249,7 +249,7 @@ class PolicyValueNet(nn.Module):
         next_emb = self.next_embedding(nxt)
         bag_emb = self.bag(observation.bag)
         fruit = (self.type_embedding(types) + self.position(geom)) * present.unsqueeze(-1)
-        board_tokens = self.board_token.expand(len(rows), -1, -1)
+        board_tokens = self.board_token.expand(rows.shape[0], -1, -1)
         if self.config.queue_in_encoder:
             board_tokens = board_tokens + (held_emb + next_emb + bag_emb).unsqueeze(1)
         if self.pairwise_encoder is not None:
@@ -425,7 +425,7 @@ class PolicyValueNet(nn.Module):
         col_danger = torch.maximum(
             impact_kill_alarm, (danger_alarm.unsqueeze(1) * first_hit_attn).sum(dim=-1)
         )
-        col_pos = steps.unsqueeze(0).expand(len(features), -1)
+        col_pos = steps.unsqueeze(0).expand(features.shape[0], -1)
 
         scalar_list = [
             1.0 - impact_clearance.clamp(-0.5, 1.5),

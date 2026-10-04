@@ -80,11 +80,13 @@ def _decode_row(obs: np.ndarray) -> tuple[list[list[float]], int, int]:
     for slot in range(max_fruits):
         kind = int(obs[slot * 3])
         if kind > 0:
-            fruits.append([
-                kind,
-                round(float(obs[slot * 3 + 1]), 4),
-                round(float(obs[slot * 3 + 2]), 4),
-            ])
+            fruits.append(
+                [
+                    kind,
+                    round(float(obs[slot * 3 + 1]), 4),
+                    round(float(obs[slot * 3 + 2]), 4),
+                ]
+            )
     tail = max_fruits * 3
     held = int(obs[tail])
     nxt = int(obs[tail + 1])
@@ -187,20 +189,22 @@ class LiveView:
         self._extract_parallel_slots(rollout, network, reward_config)
         elapsed_min = elapsed_seconds / 60.0
         percent = min(elapsed_min / max(target_minutes, 1e-5) * 100.0, 100.0)
-        self.rounds.append({
-            "round": round_number,
-            "elapsedMin": round(elapsed_min, 2),
-            "targetMin": target_minutes,
-            "percent": round(percent, 1),
-            "runEta": f"R{round_number}",
-            "rate": round(rate),
-            "medianDrops": round(float(median_drops), 1),
-            "critic": round(float(stats["explainedVariance"]), 3),
-            "entropy": round(float(stats["entropy"]), 3),
-            "anchor": round(float(stats["anchorWeight"]), 3),
-            "gap": round(float(stats["anchor"]), 4),
-            "valueLoss": round(float(stats["value"]), 5),
-        })
+        self.rounds.append(
+            {
+                "round": round_number,
+                "elapsedMin": round(elapsed_min, 2),
+                "targetMin": target_minutes,
+                "percent": round(percent, 1),
+                "runEta": f"R{round_number}",
+                "rate": round(rate),
+                "medianDrops": round(float(median_drops), 1),
+                "critic": round(float(stats["explainedVariance"]), 3),
+                "entropy": round(float(stats["entropy"]), 3),
+                "anchor": round(float(stats["anchorWeight"]), 3),
+                "gap": round(float(stats["anchor"]), 4),
+                "valueLoss": round(float(stats["value"]), 5),
+            }
+        )
         if len(self.rounds) > MAX_ROUND_HISTORY:
             self.rounds = self.rounds[-MAX_ROUND_HISTORY:]
         self._flush("Running Live PPO Training", f"Round {round_number} (8 Parallel Workers)")
@@ -209,15 +213,17 @@ class LiveView:
         self, round_number: int, result: dict, improved: bool, evals_since_best: int
     ) -> None:
         note = "new best, saved" if improved else f"no gain for {evals_since_best}"
-        self.evals.append({
-            "round": round_number,
-            "mean": round(float(result["mean"]), 1),
-            "empty": round(float(result["emptyMean"]), 1),
-            "late": round(float(result["lateMean"]), 1),
-            "p10": round(float(result["p10"]), 1),
-            "score": round(float(result["score"]), 0),
-            "note": note,
-        })
+        self.evals.append(
+            {
+                "round": round_number,
+                "mean": round(float(result["mean"]), 1),
+                "empty": round(float(result["emptyMean"]), 1),
+                "late": round(float(result["lateMean"]), 1),
+                "p10": round(float(result["p10"]), 1),
+                "score": round(float(result["score"]), 0),
+                "note": note,
+            }
+        )
         for slot in range(WATCHED_SLOTS):
             self.slot_drops[slot] = 0
             self.slot_scores[slot] = 0.0
@@ -269,19 +275,21 @@ class LiveView:
                 step_probs = [round(float(p), 3) for p in prob_chunk[step_idx, slot]]
                 if len(step_probs) < 32:
                     step_probs = step_probs + [0.0] * (32 - len(step_probs))
-                frames.append({
-                    "step": drops,
-                    "ep": ep_num,
-                    "fruits": fruits,
-                    "held": held,
-                    "next": nxt,
-                    "action": int(act_chunk[step_idx, slot]),
-                    "probs": step_probs[:32],
-                    "value": round(float(val_np[step_idx, slot]), 2),
-                    "gain": gain,
-                    "score": int(score),
-                    "died": died,
-                })
+                frames.append(
+                    {
+                        "step": drops,
+                        "ep": ep_num,
+                        "fruits": fruits,
+                        "held": held,
+                        "next": nxt,
+                        "action": int(act_chunk[step_idx, slot]),
+                        "probs": step_probs[:32],
+                        "value": round(float(val_np[step_idx, slot]), 2),
+                        "gain": gain,
+                        "score": int(score),
+                        "died": died,
+                    }
+                )
                 if died:
                     drops = 0
                     score = 0.0
@@ -289,28 +297,32 @@ class LiveView:
             self.slot_drops[slot] = drops
             self.slot_scores[slot] = score
             self.slot_episodes[slot] = ep_num
-            slots_out.append({
-                "slot": slot,
-                "title": f"AZ Worker #{slot + 1}",
-                "frames": frames,
-            })
+            slots_out.append(
+                {
+                    "slot": slot,
+                    "title": f"AZ Worker #{slot + 1}",
+                    "frames": frames,
+                }
+            )
 
         self.latest_slots = slots_out
         self.round_steps = steps
-        self.rounds.append({
-            "round": chunk_id,
-            "elapsedMin": round(elapsed_seconds / 60.0, 2),
-            "targetMin": 60.0,
-            "percent": 0.0,
-            "runEta": f"Iter {iteration}",
-            "rate": round(rate),
-            "medianDrops": round(float(median_drops), 1),
-            "critic": round(float(critic_r2), 3),
-            "entropy": 0.0,
-            "anchor": 0.0,
-            "gap": 0.0,
-            "valueLoss": round(float(value_mse), 5),
-        })
+        self.rounds.append(
+            {
+                "round": chunk_id,
+                "elapsedMin": round(elapsed_seconds / 60.0, 2),
+                "targetMin": 60.0,
+                "percent": 0.0,
+                "runEta": f"Iter {iteration}",
+                "rate": round(rate),
+                "medianDrops": round(float(median_drops), 1),
+                "critic": round(float(critic_r2), 3),
+                "entropy": 0.0,
+                "anchor": 0.0,
+                "gap": 0.0,
+                "valueLoss": round(float(value_mse), 5),
+            }
+        )
         if len(self.rounds) > MAX_ROUND_HISTORY:
             self.rounds = self.rounds[-MAX_ROUND_HISTORY:]
         self._flush("Running AlphaZero Search", label)
@@ -355,19 +367,21 @@ class LiveView:
                 step_probs = [round(float(p), 3) for p in probs[step_idx, slot]]
                 if len(step_probs) < 32:
                     step_probs = step_probs + [0.0] * (32 - len(step_probs))
-                frames.append({
-                    "step": drops,
-                    "ep": ep_num,
-                    "fruits": fruits,
-                    "held": held,
-                    "next": nxt,
-                    "action": int(act_np[step_idx, slot]),
-                    "probs": step_probs[:32],
-                    "value": round(float(val_np[step_idx, slot]), 2),
-                    "gain": gain,
-                    "score": int(score),
-                    "died": died,
-                })
+                frames.append(
+                    {
+                        "step": drops,
+                        "ep": ep_num,
+                        "fruits": fruits,
+                        "held": held,
+                        "next": nxt,
+                        "action": int(act_np[step_idx, slot]),
+                        "probs": step_probs[:32],
+                        "value": round(float(val_np[step_idx, slot]), 2),
+                        "gain": gain,
+                        "score": int(score),
+                        "died": died,
+                    }
+                )
                 if died:
                     drops = 0
                     score = 0.0
@@ -375,11 +389,13 @@ class LiveView:
             self.slot_drops[slot] = drops
             self.slot_scores[slot] = score
             self.slot_episodes[slot] = ep_num
-            slots_out.append({
-                "slot": slot,
-                "title": f"LIVE Worker #{slot + 1}",
-                "frames": frames,
-            })
+            slots_out.append(
+                {
+                    "slot": slot,
+                    "title": f"LIVE Worker #{slot + 1}",
+                    "frames": frames,
+                }
+            )
         self.latest_slots = slots_out
         self.round_steps = steps
 

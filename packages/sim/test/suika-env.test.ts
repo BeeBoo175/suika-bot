@@ -92,7 +92,7 @@ describe("worker protocol", () => {
     const reset = server.handle(JSON.stringify({ op: "reset", envs: [0, 1], seeds: [1, 2] }));
     expect("observations" in reset && reset.observations).toHaveLength(2);
     const step = server.handle(JSON.stringify({ op: "step", actions: [0, 15] }));
-    expect("results" in step && step.results.map((result) => result.drops)).toEqual([1, 1]);
+    expect("results" in step && step.results.map((result) => ("drops" in result ? result.drops : -1))).toEqual([1, 1]);
     server.dispose();
   });
 
@@ -102,7 +102,7 @@ describe("worker protocol", () => {
     const wrong = server.handle(JSON.stringify({ op: "step", actions: [0, 99] }));
     expect(wrong).toEqual({ error: expect.stringContaining("column") });
     const ok = server.handle(JSON.stringify({ op: "step", actions: [0, 1] }));
-    expect("results" in ok && ok.results.map((result) => result.drops)).toEqual([1, 1]);
+    expect("results" in ok && ok.results.map((result) => ("drops" in result ? result.drops : -1))).toEqual([1, 1]);
     expect(server.handle("not json")).toEqual({ error: expect.any(String) });
     expect(server.handle(JSON.stringify({ op: "dance" }))).toEqual({ error: expect.stringContaining("dance") });
     server.dispose();

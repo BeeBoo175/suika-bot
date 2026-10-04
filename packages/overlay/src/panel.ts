@@ -70,13 +70,65 @@ function createMeter(document: Document): { track: HTMLDivElement; fill: HTMLDiv
   return { track, fill };
 }
 
+export interface ControlPanelOptions {
+  /** When set, adds a button to load an exported `.onnx` model directly from disk in-browser. */
+  readonly onLoadModelFile?: (bytes: Uint8Array, fileName: string) => Promise<void>;
+}
+
+function createModelButton(
+  document: Document,
+  onLoad: (bytes: Uint8Array, fileName: string) => Promise<void>,
+): HTMLElement {
+  const wrap = document.createElement("div");
+  applyStyle(wrap, { marginTop: "8px", display: "flex", alignItems: "center", gap: "6px" });
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = ".onnx";
+  input.style.display = "none";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = "Load model (.onnx)";
+  applyStyle(button, {
+    width: "100%",
+    padding: "4px 8px",
+    borderRadius: "6px",
+    border: "1px solid rgba(255,255,255,0.25)",
+    background: "rgba(38, 92, 66, 0.85)",
+    color: "#e9fff1",
+    font: "inherit",
+    cursor: "pointer",
+  });
+  button.addEventListener("click", () => input.click());
+  input.addEventListener("change", () => {
+    const file = input.files?.[0];
+    if (!file) {
+      return;
+    }
+    button.textContent = "Loading model...";
+    void file
+      .arrayBuffer()
+      .then((buf) => onLoad(new Uint8Array(buf), file.name))
+      .then(() => {
+        button.textContent = `Loaded: ${file.name}`;
+      })
+      .catch(() => {
+        button.textContent = "Load failed — retry (.onnx)";
+      });
+  });
+  wrap.append(button, input);
+  return wrap;
+}
+
 /** DOM panel: status text, the live game's numbers and the pile-height meter. */
-export function createControlPanel(document: Document): ControlPanel {
+export function createControlPanel(document: Document, options: ControlPanelOptions = {}): ControlPanel {
   const panel = createPanelElement(document);
   const removeShield = shieldFromGame(document, panel);
   const text = document.createElement("div");
   const meter = createMeter(document);
   panel.append(text, meter.track);
+  if (options.onLoadModelFile) {
+    panel.append(createModelButton(document, options.onLoadModelFile));
+  }
   document.body.appendChild(panel);
 
   return {

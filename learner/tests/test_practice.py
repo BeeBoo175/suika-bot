@@ -108,9 +108,7 @@ def test_post_warmup_update_reports_and_uses_decayed_anchor_pull():
         min_anchor_weight=0.15,
         warmup_anchor_weight=1.0,
     )
-    stats = update(
-        network, optimizer, anchor, rollout, advantage, returns, config, round_number=20
-    )
+    stats = update(network, optimizer, anchor, rollout, advantage, returns, config, round_number=20)
     assert stats["learnsPolicy"]
     assert stats["anchorWeight"] == pytest.approx(0.15)
 

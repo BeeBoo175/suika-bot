@@ -171,9 +171,7 @@ export class EnvServer {
 
   private probe2(request: Probe2Request): EnvResponse {
     if (request.branches.length !== this.envs.length) {
-      throw new Error(
-        `probe2 needs one branch list per game (${this.envs.length}), got ${request.branches.length}`,
-      );
+      throw new Error(`probe2 needs one branch list per game (${this.envs.length}), got ${request.branches.length}`);
     }
     const over = this.envs.flatMap((env, index) => (env.isOver ? [index] : []));
     if (over.length > 0) {
@@ -181,13 +179,9 @@ export class EnvServer {
     }
     const perGame = this.envs.map((env, i) => env.probe2(request.branches[i]!));
     return {
-      observations: perGame.map((branches) =>
-        branches.map((items) => items.map((item) => item.observation)),
-      ),
+      observations: perGame.map((branches) => branches.map((items) => items.map((item) => item.observation))),
       results: perGame.map((branches) =>
-        branches.map((items) =>
-          items.map(({ scoreGain, died, fruitCount }) => ({ scoreGain, died, fruitCount })),
-        ),
+        branches.map((items) => items.map(({ scoreGain, died, fruitCount }) => ({ scoreGain, died, fruitCount }))),
       ),
     };
   }

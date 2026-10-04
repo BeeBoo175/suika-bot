@@ -92,6 +92,7 @@ def effective_ram_mb() -> int:
 
 def _host_ram_mb() -> int:
     if os.name == "nt":
+
         class _MemoryStatusEx(ctypes.Structure):
             _fields_ = [
                 ("dwLength", ctypes.c_ulong),

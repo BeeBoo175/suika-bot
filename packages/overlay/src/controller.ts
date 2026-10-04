@@ -19,6 +19,8 @@ export interface OverlayHandle {
 export interface OverlayOptions {
   /** Builds the model that advises drops; without one the overlay only shows the live game. */
   readonly createAdvisor?: () => DropAdvisor;
+  /** Optional handler invoked when the user loads a `.onnx` model file from the panel. */
+  readonly onLoadModelFile?: (advisor: DropAdvisor | null, bytes: Uint8Array, fileName: string) => Promise<void>;
   /** When set, game events and tick errors are also sent here as JSON lines (development only). */
   readonly logUrl?: string;
 }
@@ -74,7 +76,11 @@ export async function startOverlay(window: OverlayWindow, options: OverlayOption
         .catch(() => undefined);
     }
   };
-  const panel = createControlPanel(window.document);
+  const panel = createControlPanel(window.document, {
+    onLoadModelFile: options.onLoadModelFile
+      ? (bytes, name) => options.onLoadModelFile!(advisor, bytes, name)
+      : undefined,
+  });
   const loop = new OverlayLoop({
     probe,
     observe: () => observeGame(probe, window.document),

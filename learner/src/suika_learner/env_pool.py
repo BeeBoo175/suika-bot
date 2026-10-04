@@ -369,9 +369,7 @@ class EnvPool:
         """Non-destructively simulates K candidate columns per game across all workers."""
         arr = np.asarray(candidates, dtype=np.int64)
         if arr.ndim != 2 or arr.shape[0] != self.size or arr.shape[1] < 1:
-            raise ValueError(
-                f"probe needs shape ({self.size}, K) with K >= 1, got {arr.shape}"
-            )
+            raise ValueError(f"probe needs shape ({self.size}, K) with K >= 1, got {arr.shape}")
         if arr.min() < 0 or arr.max() >= self.layout.columns:
             raise ValueError(f"columns must lie in 0..{self.layout.columns - 1}")
         if self._rust is not None:
@@ -397,9 +395,7 @@ class EnvPool:
         score_gain = np.asarray(
             [[r["scoreGain"] for r in game_res] for game_res in results], dtype=np.float32
         )
-        died = np.asarray(
-            [[r["died"] for r in game_res] for game_res in results], dtype=bool
-        )
+        died = np.asarray([[r["died"] for r in game_res] for game_res in results], dtype=bool)
         fruit_count = np.asarray(
             [[r["fruitCount"] for r in game_res] for game_res in results], dtype=np.int64
         )
@@ -437,10 +433,7 @@ class EnvPool:
         for w_idx, worker in enumerate(self._workers):
             start = w_idx * gpw
             branches = [
-                [
-                    {"col1": int(c1[g, k1]), "col2s": c2[g, k1].tolist()}
-                    for k1 in range(c1.shape[1])
-                ]
+                [{"col1": int(c1[g, k1]), "col2s": c2[g, k1].tolist()} for k1 in range(c1.shape[1])]
                 for g in range(start, start + gpw)
             ]
             worker.send({"op": "probe2", "branches": branches})
@@ -453,9 +446,7 @@ class EnvPool:
         score_gain = np.asarray(
             [[[r["scoreGain"] for r in b] for b in g] for g in results], dtype=np.float32
         )
-        died = np.asarray(
-            [[[r["died"] for r in b] for b in g] for g in results], dtype=bool
-        )
+        died = np.asarray([[[r["died"] for r in b] for b in g] for g in results], dtype=bool)
         fruit_count = np.asarray(
             [[[r["fruitCount"] for r in b] for b in g] for g in results], dtype=np.int64
         )
