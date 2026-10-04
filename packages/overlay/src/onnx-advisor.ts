@@ -1,11 +1,11 @@
 import { FruitType, sampleDropColumns, SPAWN_Y } from "@suika/core";
 import { atRest, RealGame } from "@suika/engine";
 import type { GameObservation } from "@suika/extractor";
+import { BAG_TYPES, BagTracker } from "./bag-tracker";
 import type { DropAdvice, DropAdvisor, DropCandidateSummary, DropTrajectory, WorldPoint } from "./drop-advisor";
 
 export const MAX_FRUITS = 64;
 export const FRUIT_FIELDS = 3;
-export const BAG_TYPES = 5;
 export const OBSERVATION_SIZE = MAX_FRUITS * FRUIT_FIELDS + 2 + BAG_TYPES;
 export const DEFAULT_COLUMNS = 32;
 
@@ -20,13 +20,13 @@ const STABLE_TICKS_REQUIRED = 3;
 const QUANTIZE_SCALE = 80;
 const DEAD_SCORE = -1e6;
 
-// Matches learner/src/suika_learner/rollout.py RewardConfig defaults.
-const SCORE_WEIGHT = 0.004;
-const CLUTTER_THRESHOLD = 10;
-const CLUTTER_PENALTY = 0.02;
-const DEATH_PENALTY = 5.0;
-const REWARD_SCALE = 0.1;
-const DISCOUNT = 0.99;
+// Must equal learner/src/suika_learner/rollout.py RewardConfig and search.py SearchConfig, or the
+// browser ranks columns on a different scale than the value head was trained on.
+const SCORE_WEIGHT = 0.025;
+const CLUTTER_THRESHOLD = 12;
+const CLUTTER_PENALTY = 0.015;
+const REWARD_SCALE = 0.01;
+const DISCOUNT = 0.997;
 const PRIOR_WEIGHT = 0.02;
 const DEFAULT_ORT_CDN = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
 
@@ -56,7 +56,7 @@ export function encodeObservation(
   fruits: readonly { readonly type: number; readonly x: number; readonly y: number }[],
   held: number,
   next: number,
-  bag: readonly number[] = [2, 2, 2, 2, 2],
+  bag: readonly number[],
 ): Float32Array {
   const row = new Float32Array(OBSERVATION_SIZE);
   const sorted = [...fruits].sort((a, b) => b.y - a.y).slice(0, MAX_FRUITS);
@@ -70,9 +70,36 @@ export function encodeObservation(
   row[tail] = held;
   row[tail + 1] = next;
   for (let i = 0; i < BAG_TYPES; i += 1) {
-    row[tail + 2 + i] = bag[i] ?? 2;
+    row[tail + 2 + i] = bag[i] ?? 0;
   }
   return row;
+}
+
+interface NextFruitDraw {
+  readonly fruit: number;
+  readonly weight: number;
+  readonly bagAfter: readonly number[];
+}
+
+/**
+ * The fruit that may be dealt as the new next one, weighted by what the bag holds, each with the
+ * bag left after drawing it. An empty bag is refilled before the draw, which training scores as an
+ * even draw over the five fruit with the counts left at zero (search.py `_bag_expected_values`).
+ */
+export function nextFruitDraws(bag: readonly number[]): NextFruitDraw[] {
+  const total = bag.reduce((sum, count) => sum + count, 0);
+  const draws: NextFruitDraw[] = [];
+  for (let index = 0; index < BAG_TYPES; index += 1) {
+    const count = bag[index] ?? 0;
+    const weight = total > 0 ? count / total : 1 / BAG_TYPES;
+    if (weight <= 0) {
+      continue;
+    }
+    const bagAfter = [...bag];
+    bagAfter[index] = Math.max(count - 1, 0);
+    draws.push({ fruit: index + 1, weight, bagAfter });
+  }
+  return draws;
 }
 
 /** True only when no fruit is freshly released or still falling/rolling across the board. */
@@ -246,10 +273,11 @@ export async function chooseColumnInBrowser(
   observation: GameObservation,
   columns: number,
   searchTopK: number,
+  bag: readonly number[],
 ): Promise<BrowserChoice> {
   const held = observation.held;
   const next = observation.next ?? FruitType.Cherry;
-  const rootRow = encodeObservation(observation.fruits, held, next);
+  const rootRow = encodeObservation(observation.fruits, held, next, bag);
   const { logits, values: rootValues } = await session.run(rootRow, 1);
 
   if (searchTopK <= 0) {
@@ -314,15 +342,16 @@ export async function chooseColumnInBrowser(
     };
   }
 
-  // Evaluate E_{future ~ uniform(1..5)}[V(afterstate)] in one batched ONNX call.
-  const batchCount = aliveIndices.length * BAG_TYPES;
+  // Evaluate E_{next fruit ~ bag}[V(afterstate)] for every surviving column in one batched ONNX call.
+  const draws = nextFruitDraws(bag);
+  const batchCount = aliveIndices.length * draws.length;
   const batchObs = new Float32Array(batchCount * OBSERVATION_SIZE);
   for (let idx = 0; idx < aliveIndices.length; idx += 1) {
     const sim = sims[aliveIndices[idx]!]!;
-    for (let nextFruit = 1; nextFruit <= BAG_TYPES; nextFruit += 1) {
-      const row = encodeObservation(sim.afterFruits, next, nextFruit);
-      batchObs.set(row, (idx * BAG_TYPES + (nextFruit - 1)) * OBSERVATION_SIZE);
-    }
+    draws.forEach((draw, drawIndex) => {
+      const row = encodeObservation(sim.afterFruits, next, draw.fruit, draw.bagAfter);
+      batchObs.set(row, (idx * draws.length + drawIndex) * OBSERVATION_SIZE);
+    });
   }
   const { values } = await session.run(batchObs, batchCount);
 
@@ -337,10 +366,9 @@ export async function chooseColumnInBrowser(
   for (let idx = 0; idx < aliveIndices.length; idx += 1) {
     const sim = sims[aliveIndices[idx]!]!;
     let expectedVal = 0;
-    for (let f = 0; f < BAG_TYPES; f += 1) {
-      expectedVal += values[idx * BAG_TYPES + f]!;
-    }
-    expectedVal /= BAG_TYPES;
+    draws.forEach((draw, drawIndex) => {
+      expectedVal += draw.weight * values[idx * draws.length + drawIndex]!;
+    });
     const clutter = Math.max(sim.fruitCount - CLUTTER_THRESHOLD, 0) * CLUTTER_PENALTY;
     const stepReward = (1.0 + SCORE_WEIGHT * sim.scoreGain - clutter) * REWARD_SCALE;
     const total = stepReward + DISCOUNT * expectedVal + PRIOR_WEIGHT * logProbs[sim.col]!;
@@ -356,7 +384,6 @@ export async function chooseColumnInBrowser(
   ranked.sort((a, b) => b.score - a.score);
   const winner = ranked[0]!;
 
-  void DEATH_PENALTY;
   return {
     col: winner.col,
     predictedGain: winner.gain,
@@ -384,6 +411,7 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
   let requestedKey = "";
   let inFlight = false;
   let latestAdvice: DropAdvice | null = null;
+  const bagTracker = new BagTracker();
 
   async function loadModelBytes(bytes: Uint8Array): Promise<void> {
     const nextSession = await buildSession(bytes);
@@ -418,7 +446,7 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
     inFlight = true;
     requestedKey = key;
     const startedAt = window.performance.now();
-    void chooseColumnInBrowser(active, observation, columns, searchTopK)
+    void chooseColumnInBrowser(active, observation, columns, searchTopK, bagTracker.remaining())
       .then((choice) => {
         if (disposed || key !== requestedKey) {
           return;
@@ -457,6 +485,7 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
         latestAdvice = null;
         return null;
       }
+      bagTracker.observe(observation);
       const key = boardFingerprint(observation);
       if (key === lastSeenKey) {
         stableTicks += 1;

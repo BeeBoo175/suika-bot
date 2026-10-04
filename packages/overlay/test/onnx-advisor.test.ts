@@ -4,6 +4,7 @@ import {
   chooseColumnInBrowser,
   encodeObservation,
   isBoardCalm,
+  nextFruitDraws,
   OBSERVATION_SIZE,
   type OnnxInferenceSession,
 } from "../src/onnx-advisor";
@@ -18,13 +19,30 @@ describe("in-browser ONNX advisor", () => {
       ],
       FruitType.Grape,
       FruitType.Apple,
+      [1, 0, 2, 1, 0],
     );
     expect(row.length).toBe(OBSERVATION_SIZE);
     expect(row[0]).toBe(FruitType.Orange);
     expect(row[3]).toBe(FruitType.Cherry);
     expect(row[192]).toBe(FruitType.Grape);
     expect(row[193]).toBe(FruitType.Apple);
-    expect(Array.from(row.slice(194, 199))).toEqual([2, 2, 2, 2, 2]);
+    expect(Array.from(row.slice(194, 199))).toEqual([1, 0, 2, 1, 0]);
+  });
+
+  it("weights the next fruit by the bag and draws it out, as the training search does", () => {
+    const draws = nextFruitDraws([1, 0, 2, 1, 0]);
+    expect(draws.map((draw) => draw.fruit)).toEqual([1, 3, 4]);
+    expect(draws.map((draw) => draw.weight)).toEqual([0.25, 0.5, 0.25]);
+    expect(draws[1]!.bagAfter).toEqual([1, 0, 1, 1, 0]);
+  });
+
+  it("scores an emptied bag as an even draw with the counts left at zero", () => {
+    const draws = nextFruitDraws([0, 0, 0, 0, 0]);
+    expect(draws).toHaveLength(5);
+    for (const draw of draws) {
+      expect(draw.weight).toBeCloseTo(0.2);
+      expect(draw.bagAfter).toEqual([0, 0, 0, 0, 0]);
+    }
   });
 
   it("picks the highest-logit column directly in 0-ply mode", async () => {
@@ -37,7 +55,7 @@ describe("in-browser ONNX advisor", () => {
       dispose() {},
     };
     const obs = observation();
-    const choice = await chooseColumnInBrowser(session, obs, 32, 0);
+    const choice = await chooseColumnInBrowser(session, obs, 32, 0, [2, 2, 1, 2, 1]);
     expect(choice.col).toBe(19);
     expect(choice.predictedGain).toBe(0);
     expect(choice.branches).toBe(0);
