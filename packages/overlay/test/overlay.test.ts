@@ -27,7 +27,11 @@ function recordingContext() {
     beginPath: record("beginPath"),
     moveTo: record("moveTo"),
     lineTo: record("lineTo"),
+    arc: record("arc"),
     stroke: record("stroke"),
+    fill: record("fill"),
+    setLineDash: record("setLineDash"),
+    fillStyle: "",
     strokeStyle: "",
     lineWidth: 0,
     shadowColor: "",
@@ -58,6 +62,33 @@ describe("guide", () => {
     drawGuide(context, buildGuide({ x: 0.1 }, mapping), { width: 800, height: 600 });
     expect(calls[0]).toBe("clearRect");
     expect(calls).toContain("stroke");
+  });
+
+  it("draws the trajectory path and ghost landing circle when trajectory data is present", () => {
+    const { context, calls } = recordingContext();
+    const guide = buildGuide(
+      {
+        x: 0.12,
+        trajectory: {
+          points: [
+            { x: 0.12, y: SPAWN_Y },
+            { x: 0.12, y: 0.35 },
+            { x: 0.14, y: 0.38 },
+          ],
+          end: { x: 0.14, y: 0.38 },
+          landingY: 0.35,
+          endsInMerge: true,
+        },
+      },
+      mapping,
+      FruitType.Grape,
+    );
+    expect(guide.ghost?.endsInMerge).toBe(true);
+    expect(guide.ghost?.radius).toBeGreaterThan(0);
+    drawGuide(context, guide, { width: 800, height: 600 });
+    expect(calls).toContain("setLineDash");
+    expect(calls).toContain("arc");
+    expect(calls).toContain("fill");
   });
 });
 

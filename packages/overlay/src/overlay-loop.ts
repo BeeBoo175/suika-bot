@@ -145,7 +145,7 @@ export class OverlayLoop {
       }
       return;
     }
-    const guide = buildGuide(advice, observation.mapping);
+    const guide = buildGuide(advice, observation.mapping, observation.held);
     const guideKey = JSON.stringify(guide);
     if (guideKey !== this.lastGuideKey) {
       this.lastGuideKey = guideKey;

@@ -1,7 +1,7 @@
-import { FruitType, sampleDropColumns } from "@suika/core";
+import { FruitType, sampleDropColumns, SPAWN_Y } from "@suika/core";
 import { atRest, RealGame } from "@suika/engine";
 import type { GameObservation } from "@suika/extractor";
-import type { DropAdvice, DropAdvisor, DropCandidateSummary } from "./drop-advisor";
+import type { DropAdvice, DropAdvisor, DropCandidateSummary, DropTrajectory, WorldPoint } from "./drop-advisor";
 
 export const MAX_FRUITS = 64;
 export const FRUIT_FIELDS = 3;
@@ -104,12 +104,49 @@ function logSoftmax(logits: Float32Array): Float32Array {
   return out;
 }
 
-function stepUntilCalm(game: RealGame): void {
+const TRAJECTORY_MIN_STEP_SQ = 0.004 * 0.004;
+
+function stepUntilCalm(game: RealGame, handle: number, dropX: number): DropTrajectory {
+  const points: WorldPoint[] = [{ x: dropX, y: SPAWN_Y }];
+  let lastPoint: WorldPoint = points[0]!;
+  let lastPos: WorldPoint = lastPoint;
+  let firstTouchY: number | null = null;
+  let endsInMerge = false;
+  let tracking = true;
   let quiet = 0;
+
   for (let steps = 0; steps < CALM_MAX_STEPS && quiet < CALM_QUIET_STEPS && !game.isDead; steps += 1) {
     game.step();
+    if (tracking) {
+      if (firstTouchY === null && !game.hasFallingFruit) {
+        firstTouchY = lastPos.y;
+      }
+      const pos = game.positionOf(handle);
+      if (pos === null) {
+        endsInMerge = true;
+        tracking = false;
+      } else {
+        lastPos = pos;
+        const dx = pos.x - lastPoint.x;
+        const dy = pos.y - lastPoint.y;
+        if (dx * dx + dy * dy >= TRAJECTORY_MIN_STEP_SQ) {
+          points.push(pos);
+          lastPoint = pos;
+        }
+      }
+    }
     quiet = game.isCalm(CALM_LINEAR_LIMIT, CALM_ANGULAR_LIMIT) ? quiet + 1 : 0;
   }
+
+  if (lastPoint.x !== lastPos.x || lastPoint.y !== lastPos.y) {
+    points.push(lastPos);
+  }
+  return {
+    points,
+    end: lastPos,
+    landingY: firstTouchY ?? lastPos.y,
+    endsInMerge,
+  };
 }
 
 interface OrtGlobal {
@@ -180,6 +217,7 @@ export interface BrowserChoice {
   readonly value: number;
   readonly branches: number;
   readonly best: readonly DropCandidateSummary[];
+  readonly trajectory?: DropTrajectory;
 }
 
 /**
@@ -218,14 +256,16 @@ export async function chooseColumnInBrowser(
     readonly scoreGain: number;
     readonly fruitCount: number;
     readonly afterFruits: readonly { readonly type: number; readonly x: number; readonly y: number }[];
+    readonly trajectory: DropTrajectory;
   }
 
   const sims: CandidateSim[] = [];
   for (const col of candidates) {
     const sim = new RealGame(baseRest);
     try {
-      sim.drop(held, dropXs[col]!);
-      stepUntilCalm(sim);
+      const dropX = dropXs[col]!;
+      const handle = sim.drop(held, dropX);
+      const trajectory = stepUntilCalm(sim, handle, dropX);
       const afterFruits = sim.snapshot();
       sims.push({
         col,
@@ -233,6 +273,7 @@ export async function chooseColumnInBrowser(
         scoreGain: sim.score,
         fruitCount: afterFruits.length,
         afterFruits,
+        trajectory,
       });
     } finally {
       sim.dispose();
@@ -252,6 +293,7 @@ export async function chooseColumnInBrowser(
       value: DEAD_SCORE,
       branches: sims.length,
       best: [],
+      ...(sims[0] ? { trajectory: sims[0].trajectory } : {}),
     };
   }
 
@@ -273,6 +315,7 @@ export async function chooseColumnInBrowser(
     readonly score: number;
     readonly value: number;
     readonly gain: number;
+    readonly trajectory: DropTrajectory;
   }[] = [];
   for (let idx = 0; idx < aliveIndices.length; idx += 1) {
     const sim = sims[aliveIndices[idx]!]!;
@@ -290,6 +333,7 @@ export async function chooseColumnInBrowser(
       score: total,
       value: expectedVal,
       gain: sim.scoreGain,
+      trajectory: sim.trajectory,
     });
   }
   ranked.sort((a, b) => b.score - a.score);
@@ -302,6 +346,7 @@ export async function chooseColumnInBrowser(
     value: winner.value,
     branches: sims.length,
     best: ranked.slice(0, 3).map(({ x, score, gain }) => ({ x, score, gain })),
+    trajectory: winner.trajectory,
   };
 }
 
@@ -371,6 +416,7 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
           thinkMs: Math.round((window.performance.now() - startedAt) * 10) / 10,
           branches: choice.branches,
           best: choice.best,
+          ...(choice.trajectory ? { trajectory: choice.trajectory } : {}),
         };
         latestHeld = observation.held;
       })

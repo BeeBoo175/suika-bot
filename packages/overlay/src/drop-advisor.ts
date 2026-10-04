@@ -6,6 +6,19 @@ export interface DropCandidateSummary {
   readonly gain: number;
 }
 
+export interface WorldPoint {
+  readonly x: number;
+  readonly y: number;
+}
+
+/** Simulated path of the dropped fruit from release to rest or merge, in world units. */
+export interface DropTrajectory {
+  readonly points: readonly WorldPoint[];
+  readonly end: WorldPoint;
+  readonly landingY: number;
+  readonly endsInMerge: boolean;
+}
+
 /** Where the advisor would release the held fruit, in world units. */
 export interface DropAdvice {
   readonly x: number;
@@ -21,6 +34,8 @@ export interface DropAdvice {
   readonly branches?: number;
   /** Top candidate columns ranked by total evaluation score. */
   readonly best?: readonly DropCandidateSummary[];
+  /** Simulated trajectory and resting/merge point of the dropped fruit, when available. */
+  readonly trajectory?: DropTrajectory;
 }
 
 /**
