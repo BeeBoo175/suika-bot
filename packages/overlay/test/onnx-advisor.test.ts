@@ -1,8 +1,9 @@
-import { FruitType } from "@suika/core";
+import { FruitType, SPAWN_Y } from "@suika/core";
 import { describe, expect, it } from "vitest";
 import {
   chooseColumnInBrowser,
   encodeObservation,
+  isBoardCalm,
   OBSERVATION_SIZE,
   type OnnxInferenceSession,
 } from "../src/onnx-advisor";
@@ -40,5 +41,20 @@ describe("in-browser ONNX advisor", () => {
     expect(choice.col).toBe(19);
     expect(choice.predictedGain).toBe(0);
     expect(choice.branches).toBe(0);
+  });
+
+  it("treats falling, rolling, or freshly spawned fruits as not calm", () => {
+    const resting = observation();
+    expect(isBoardCalm(resting)).toBe(true);
+
+    const falling = {
+      fruits: [{ type: FruitType.Cherry, x: 0.12, y: 0.2, motion: { vx: 0, vy: 0.4, angle: 0, angularVelocity: 0 } }],
+    };
+    expect(isBoardCalm(falling)).toBe(false);
+
+    const spawned = {
+      fruits: [{ type: FruitType.Cherry, x: 0.12, y: SPAWN_Y, motion: { vx: 0, vy: 0, angle: 0, angularVelocity: 0 } }],
+    };
+    expect(isBoardCalm(spawned)).toBe(false);
   });
 });

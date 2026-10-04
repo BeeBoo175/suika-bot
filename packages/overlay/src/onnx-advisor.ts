@@ -11,9 +11,12 @@ export const DEFAULT_COLUMNS = 32;
 
 const CALM_LINEAR_LIMIT = 0.02;
 const CALM_ANGULAR_LIMIT = 4;
+const LIVE_CALM_LINEAR_LIMIT = 0.03;
+const LIVE_CALM_ANGULAR_LIMIT = 4;
+const SPAWN_RELEASE_BAND = 0.005;
 const CALM_QUIET_STEPS = 30;
 const CALM_MAX_STEPS = 420;
-const STABLE_TICKS_REQUIRED = 2;
+const STABLE_TICKS_REQUIRED = 3;
 const QUANTIZE_SCALE = 200;
 const DEAD_SCORE = -1e6;
 
@@ -70,6 +73,20 @@ export function encodeObservation(
     row[tail + 2 + i] = bag[i] ?? 2;
   }
   return row;
+}
+
+/** True only when no fruit is freshly released or still falling/rolling across the board. */
+export function isBoardCalm(observation: Pick<GameObservation, "fruits">): boolean {
+  for (const fruit of observation.fruits) {
+    if (fruit.y <= SPAWN_Y + SPAWN_RELEASE_BAND) {
+      return false;
+    }
+    const speed = Math.hypot(fruit.motion.vx, fruit.motion.vy);
+    if (speed >= LIVE_CALM_LINEAR_LIMIT || Math.abs(fruit.motion.angularVelocity) >= LIVE_CALM_ANGULAR_LIMIT) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function boardFingerprint(observation: GameObservation): string {
@@ -367,7 +384,6 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
   let requestedKey = "";
   let inFlight = false;
   let latestAdvice: DropAdvice | null = null;
-  let latestHeld = -1;
 
   async function loadModelBytes(bytes: Uint8Array): Promise<void> {
     const nextSession = await buildSession(bytes);
@@ -404,7 +420,7 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
     const startedAt = window.performance.now();
     void chooseColumnInBrowser(active, observation, columns, searchTopK)
       .then((choice) => {
-        if (disposed) {
+        if (disposed || key !== requestedKey) {
           return;
         }
         const dropXs = sampleDropColumns(observation.held, columns);
@@ -418,7 +434,6 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
           best: choice.best,
           ...(choice.trajectory ? { trajectory: choice.trajectory } : {}),
         };
-        latestHeld = observation.held;
       })
       .catch(() => undefined)
       .finally(() => {
@@ -435,15 +450,20 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
       if (!session) {
         return null;
       }
+      if (!isBoardCalm(observation)) {
+        lastSeenKey = "";
+        stableTicks = 0;
+        requestedKey = "";
+        latestAdvice = null;
+        return null;
+      }
       const key = boardFingerprint(observation);
       if (key === lastSeenKey) {
         stableTicks += 1;
       } else {
         lastSeenKey = key;
         stableTicks = 1;
-        if (observation.held !== latestHeld) {
-          latestAdvice = null;
-        }
+        latestAdvice = null;
       }
       if (!inFlight && stableTicks >= STABLE_TICKS_REQUIRED && key !== requestedKey) {
         evaluateAsync(key, observation);

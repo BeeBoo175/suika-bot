@@ -104,6 +104,21 @@ describe("pile height", () => {
     const overflowing = observation([{ type: FruitType.Watermelon, x: MIDDLE_X, y: DANGER_LINE_Y }]);
     expect(pileHeightShare(overflowing)).toBe(1);
   });
+
+  it("ignores freshly released or falling fruits when computing pile height", () => {
+    const falling = {
+      fruits: [
+        { type: FruitType.Cherry, x: MIDDLE_X, y: SPAWN_Y, motion: { vx: 0, vy: 0, angle: 0, angularVelocity: 0 } },
+        {
+          type: FruitType.Grape,
+          x: MIDDLE_X,
+          y: DANGER_LINE_Y,
+          motion: { vx: 0, vy: 0.3, angle: 0, angularVelocity: 0 },
+        },
+      ],
+    };
+    expect(pileHeightShare(falling)).toBe(0);
+  });
 });
 
 describe("panel model", () => {

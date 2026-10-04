@@ -5,6 +5,7 @@ import {
   getFruitSpec,
   LEFT_WALL_INNER_X,
   RIGHT_WALL_INNER_X,
+  SPAWN_Y,
 } from "@suika/core";
 import type { GameObservation } from "@suika/extractor";
 import { DropAdvice } from "./drop-advisor";
@@ -40,10 +41,16 @@ const PHASE_TEXT: Record<Exclude<OverlayPhase, "watching">, string> = {
 const NO_ADVISOR_TEXT = "Watching the game. No advisor is loaded.";
 const WAITING_FOR_ADVICE_TEXT = "Waiting for advice on this board.";
 
-/** Share of the height between floor and danger line that the pile's highest fruit reaches. */
+const FALLING_VY_THRESHOLD = 0.05;
+const SPAWN_RELEASE_BAND = 0.005;
+
+/** Share of the height between floor and danger line that the settled pile's highest fruit reaches. */
 export function pileHeightShare(observation: Pick<GameObservation, "fruits">): number {
   let highest = 0;
   for (const fruit of observation.fruits) {
+    if (fruit.y <= SPAWN_Y + SPAWN_RELEASE_BAND || fruit.motion.vy > FALLING_VY_THRESHOLD) {
+      continue;
+    }
     const top = FLOOR_TOP_Y - (fruit.y - getFruitSpec(fruit.type).radius);
     highest = Math.max(highest, top);
   }
