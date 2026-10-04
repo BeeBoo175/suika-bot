@@ -29,10 +29,19 @@ async function readBody(request: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString("utf8").replace(/\r?\n/g, " ");
 }
 
-/** The page fetches the build id cross-origin, so every response allows any origin. */
-const CORS = { "access-control-allow-origin": "*" };
+/** suika.world's Sentry wrapper adds tracing headers to fetch, so answer CORS preflights too. */
+const CORS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "GET, POST, OPTIONS",
+  "access-control-allow-headers": "*",
+  "access-control-allow-private-network": "true",
+};
 
 const server = createServer(async (request, response) => {
+  if (request.method === "OPTIONS") {
+    response.writeHead(204, CORS).end();
+    return;
+  }
   const path = new URL(request.url ?? "/", origin).pathname;
   try {
     if (path === "/" || path === "/loader.html") {
