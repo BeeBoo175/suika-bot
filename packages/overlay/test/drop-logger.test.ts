@@ -46,6 +46,80 @@ describe("drop logger", () => {
     expect(entry!.timing).toEqual({ dropAfterAdviceMs: 300, nextAdviceAfterDropMs: 1200 });
   });
 
+  describe("landing report", () => {
+    const predictedBoard = [
+      { type: FruitType.Grape, x: 0.12, y: 0.38 },
+      { type: FruitType.Cherry, x: 0.2, y: 0.4 },
+    ];
+
+    function turnWithPrediction(logger: DropLogger): void {
+      logger.reset("game-landing");
+      const before = { ...observation([{ type: FruitType.Grape, x: 0.12, y: 0.38 }]), held: FruitType.Cherry };
+      logger.observeAdvice(
+        before,
+        { x: 0.2, signature: "sig-1", predictedGain: 0, afterFruits: predictedBoard },
+        1_000,
+      );
+    }
+
+    it("measures the real release position and a matching board without attaching boards", () => {
+      const logger = new DropLogger();
+      turnWithPrediction(logger);
+      logger.recordAutoDrop(0.2, 1_300);
+
+      logger.observeRelease(observation([{ type: FruitType.Grape, x: 0.12, y: 0.38 }]));
+      logger.observeRelease(
+        observation([
+          { type: FruitType.Grape, x: 0.12, y: 0.38 },
+          { type: FruitType.Cherry, x: 0.2031, y: 0.1 },
+        ]),
+      );
+      logger.observeRelease(
+        observation([
+          { type: FruitType.Grape, x: 0.12, y: 0.38 },
+          { type: FruitType.Cherry, x: 0.9, y: 0.3 },
+        ]),
+      );
+
+      const settled = observation(predictedBoard.map((fruit) => ({ ...fruit, x: fruit.x + 0.001 })));
+      const entry = logger.observeAdvice(settled, { x: 0.1, signature: "sig-2" }, 2_500);
+
+      expect(entry?.releasedX).toBe(0.2031);
+      expect(entry?.landing?.matched).toBe(2);
+      expect(entry?.landing?.maxError).toBeCloseTo(0.001, 6);
+      expect(entry?.landing?.divergent).toBe(false);
+      expect(entry?.landing?.predicted).toBeUndefined();
+      expect(entry?.landing?.actual).toBeUndefined();
+    });
+
+    it("attaches both rounded boards when the live board diverges from the prediction", () => {
+      const logger = new DropLogger();
+      turnWithPrediction(logger);
+      logger.recordAutoDrop(0.2, 1_300);
+
+      const settled = observation([{ type: FruitType.Grape, x: 0.123456789, y: 0.38 }]);
+      const entry = logger.observeAdvice(settled, { x: 0.1, signature: "sig-2" }, 2_500);
+
+      expect(entry?.landing?.divergent).toBe(true);
+      expect(entry?.landing?.predictedCount).toBe(2);
+      expect(entry?.landing?.actualCount).toBe(1);
+      expect(entry?.landing?.predicted).toEqual(predictedBoard);
+      expect(entry?.landing?.actual).toEqual([{ type: FruitType.Grape, x: 0.12346, y: 0.38 }]);
+    });
+
+    it("skips the comparison for a manual drop, which leaves the advised column", () => {
+      const logger = new DropLogger();
+      turnWithPrediction(logger);
+
+      const settled = observation(predictedBoard);
+      const entry = logger.observeAdvice(settled, { x: 0.1, signature: "sig-2" }, 2_500);
+
+      expect(entry?.auto).toBe(false);
+      expect(entry?.landing).toBeUndefined();
+      expect(entry?.releasedX).toBeUndefined();
+    });
+  });
+
   it("flushes the final pending turn on game over and resets ids on a new game", () => {
     const logger = new DropLogger();
     logger.reset("game-a");

@@ -81,6 +81,7 @@ export class OverlayLoop {
     const live = session.over ? null : observation;
     const advice = live && parts.advisor ? parts.advisor.advise(live) : null;
     if (live) {
+      this.dropLogger.observeRelease(live);
       const completed = this.dropLogger.observeAdvice(live, advice, now);
       if (completed) {
         parts.postLog(completed);

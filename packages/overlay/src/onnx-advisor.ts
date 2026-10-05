@@ -2,6 +2,7 @@ import { FruitType, sampleDropColumns, SPAWN_Y } from "@suika/core";
 import { atRest, RealGame } from "@suika/engine";
 import type { GameObservation } from "@suika/extractor";
 import { BAG_TYPES, BagTracker } from "./bag-tracker";
+import type { BoardFruit } from "./board-compare";
 import type { DropAdvice, DropAdvisor, DropCandidateSummary, DropTrajectory, WorldPoint } from "./drop-advisor";
 
 export const MAX_FRUITS = 64;
@@ -292,6 +293,7 @@ export interface BrowserChoice {
   readonly best: readonly DropCandidateSummary[];
   readonly candidates?: readonly { readonly col: number; readonly q: number }[];
   readonly trajectory?: DropTrajectory;
+  readonly afterFruits?: readonly BoardFruit[];
 }
 
 interface Ply1Sim {
@@ -299,7 +301,7 @@ interface Ply1Sim {
   readonly dead: boolean;
   readonly scoreGain: number;
   readonly fruitCount: number;
-  readonly afterFruits: readonly { readonly type: number; readonly x: number; readonly y: number }[];
+  readonly afterFruits: readonly BoardFruit[];
   readonly trajectory: DropTrajectory;
 }
 
@@ -310,6 +312,7 @@ interface RankedCandidate {
   readonly value: number;
   readonly gain: number;
   readonly trajectory: DropTrajectory;
+  readonly afterFruits: readonly BoardFruit[];
 }
 
 async function scoreTwoPlyCandidates(
@@ -411,6 +414,7 @@ async function scoreTwoPlyCandidates(
         value: DEAD_SCORE,
         gain: sim.scoreGain,
         trajectory: sim.trajectory,
+        afterFruits: sim.afterFruits,
       });
       continue;
     }
@@ -442,6 +446,7 @@ async function scoreTwoPlyCandidates(
       value: bestVal,
       gain: sim.scoreGain,
       trajectory: sim.trajectory,
+      afterFruits: sim.afterFruits,
     });
   }
   ranked.sort((a, b) => b.score - a.score);
@@ -515,7 +520,7 @@ export async function chooseColumnInBrowser(
       branches: sims.length,
       best: [],
       candidates: sims.map((sim) => ({ col: sim.col, q: DEAD_SCORE + PRIOR_WEIGHT * logProbs[sim.col]! })),
-      ...(sims[0] ? { trajectory: sims[0].trajectory } : {}),
+      ...(sims[0] ? { trajectory: sims[0].trajectory, afterFruits: sims[0].afterFruits } : {}),
     };
   }
 
@@ -540,6 +545,7 @@ export async function chooseColumnInBrowser(
       best: ranked.slice(0, 3).map(({ x, score, gain }) => ({ x, score, gain })),
       candidates: ranked.map(({ col, score }) => ({ col, q: score })),
       trajectory: winner.trajectory,
+      afterFruits: winner.afterFruits,
     };
   }
 
@@ -572,6 +578,7 @@ export async function chooseColumnInBrowser(
       value: expectedVal,
       gain: sim.scoreGain,
       trajectory: sim.trajectory,
+      afterFruits: sim.afterFruits,
     });
   }
   ranked.sort((a, b) => b.score - a.score);
@@ -585,6 +592,7 @@ export async function chooseColumnInBrowser(
     best: ranked.slice(0, 3).map(({ x, score, gain }) => ({ x, score, gain })),
     candidates: ranked.map(({ col, score }) => ({ col, q: score })),
     trajectory: winner.trajectory,
+    afterFruits: winner.afterFruits,
   };
 }
 
@@ -656,6 +664,7 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
           branches: choice.branches,
           best: choice.best,
           ...(choice.trajectory ? { trajectory: choice.trajectory } : {}),
+          ...(choice.afterFruits ? { afterFruits: choice.afterFruits } : {}),
         };
       })
       .catch(() => undefined)

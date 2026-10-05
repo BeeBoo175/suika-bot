@@ -1,4 +1,5 @@
 import type { GameObservation } from "@suika/extractor";
+import type { BoardFruit } from "./board-compare";
 
 export interface DropCandidateSummary {
   readonly x: number;
@@ -36,6 +37,8 @@ export interface DropAdvice {
   readonly best?: readonly DropCandidateSummary[];
   /** Simulated trajectory and resting/merge point of the dropped fruit, when available. */
   readonly trajectory?: DropTrajectory;
+  /** The advised drop's simulated settled board, compared with the live board after the drop. */
+  readonly afterFruits?: readonly BoardFruit[];
 }
 
 /**

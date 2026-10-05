@@ -1,6 +1,10 @@
 import { FruitType, getFruitSpec } from "@suika/core";
 import type { GameObservation } from "@suika/extractor";
+import { compareBoards } from "./board-compare";
+import type { BoardComparison, BoardFruit } from "./board-compare";
 import type { DropAdvice, DropCandidateSummary } from "./drop-advisor";
+
+const COORDINATE_ROUNDING = 100_000;
 
 export interface PileSummary {
   readonly total: number;
@@ -10,6 +14,13 @@ export interface PileSummary {
 export interface DropTiming {
   readonly dropAfterAdviceMs?: number;
   readonly nextAdviceAfterDropMs?: number;
+}
+
+/** How the live board ended up against the advisor's simulated one for an autoplayed drop. */
+export interface LandingReport extends BoardComparison {
+  /** Both boards in full, only when they diverge, so ordinary lines stay small. */
+  readonly predicted?: readonly BoardFruit[];
+  readonly actual?: readonly BoardFruit[];
 }
 
 export interface DropLogEntry {
@@ -29,6 +40,9 @@ export interface DropLogEntry {
   readonly pileAfter?: PileSummary;
   readonly auto: boolean;
   readonly droppedX?: number;
+  /** Where the live game actually spawned the dropped fruit, read from its physics world. */
+  readonly releasedX?: number;
+  readonly landing?: LandingReport;
   readonly timing?: DropTiming;
 }
 
@@ -36,6 +50,7 @@ interface PendingTurn {
   key: string;
   readonly advisedAt: number;
   readonly held: string;
+  readonly heldType: FruitType;
   readonly next: string;
   advice: DropAdvice;
   readonly scoreBefore: number;
@@ -43,6 +58,28 @@ interface PendingTurn {
   auto: boolean;
   droppedX?: number;
   droppedAt?: number;
+  releasedX?: number;
+}
+
+function roundTo(value: number): number {
+  return Math.round(value * COORDINATE_ROUNDING) / COORDINATE_ROUNDING;
+}
+
+function roundBoard(fruits: readonly BoardFruit[]): BoardFruit[] {
+  return fruits.map(({ type, x, y }) => ({ type, x: roundTo(x), y: roundTo(y) }));
+}
+
+function describeLanding(predicted: readonly BoardFruit[], actual: readonly BoardFruit[]): LandingReport {
+  const comparison = compareBoards(predicted, actual);
+  const rounded = {
+    ...comparison,
+    meanError: roundTo(comparison.meanError),
+    maxError: roundTo(comparison.maxError),
+  };
+  if (!comparison.divergent) {
+    return rounded;
+  }
+  return { ...rounded, predicted: roundBoard(predicted), actual: roundBoard(actual) };
 }
 
 function fruitName(type: FruitType | null): string {
@@ -106,6 +143,7 @@ export class DropLogger {
       key,
       advisedAt: now,
       held,
+      heldType: observation.held,
       next: fruitName(observation.next),
       advice,
       scoreBefore: score,
@@ -122,6 +160,28 @@ export class DropLogger {
     this.pending.auto = true;
     this.pending.droppedX = worldX;
     this.pending.droppedAt = now;
+  }
+
+  /**
+   * Notes where the live game spawned the fruit just dropped: the first board holding more fruit
+   * than before the drop has it as its highest fruit of the held type.
+   */
+  observeRelease(observation: GameObservation): void {
+    const turn = this.pending;
+    if (!turn || turn.droppedAt === undefined || turn.releasedX !== undefined) {
+      return;
+    }
+    if (observation.fruits.length <= turn.pile.total) {
+      return;
+    }
+    const sameType = observation.fruits.filter((fruit) => fruit.type === turn.heldType);
+    const highest = sameType.reduce<(typeof sameType)[number] | null>(
+      (top, fruit) => (top === null || fruit.y < top.y ? fruit : top),
+      null,
+    );
+    if (highest) {
+      turn.releasedX = highest.x;
+    }
   }
 
   finish(observation: GameObservation | null, now: number): DropLogEntry | null {
@@ -143,6 +203,9 @@ export class DropLogger {
       timing.nextAdviceAfterDropMs = Math.round(now - turn.droppedAt);
     }
     const hasTiming = Object.keys(timing).length > 0;
+    // A manual drop leaves the advised column, so only autoplayed drops have a prediction to check.
+    const predicted = turn.advice.afterFruits;
+    const landing = turn.auto && predicted && after ? describeLanding(predicted, after.fruits) : null;
     return {
       id,
       game: this.gameId,
@@ -160,6 +223,8 @@ export class DropLogger {
       ...(after ? { pileAfter: summarizePile(after.fruits) } : {}),
       auto: turn.auto,
       ...(turn.droppedX !== undefined ? { droppedX: turn.droppedX } : {}),
+      ...(turn.releasedX !== undefined ? { releasedX: turn.releasedX } : {}),
+      ...(landing ? { landing } : {}),
       ...(hasTiming ? { timing } : {}),
     };
   }
