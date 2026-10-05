@@ -10,7 +10,14 @@ from suika_learner.afterstate import TdConfig, expectile_loss, td_update_steps
 from suika_learner.expert_data import ExpertData, ObservationLayout
 from suika_learner.model import PolicyValueNet
 from suika_learner.rollout import RewardConfig
-from suika_learner.transitions import TransitionBuffer, extract_grandmaster_transitions
+from suika_learner.transitions import (
+    MIRROR_AXIS_X,
+    TransitionBatch,
+    TransitionBuffer,
+    build_nstep_episode,
+    extract_grandmaster_transitions,
+    mirror_transitions,
+)
 
 LAYOUT = ObservationLayout(
     observation_size=199, max_fruits=64, fruit_fields=3, bag_types=5, columns=8
@@ -92,3 +99,115 @@ def test_transition_buffer_wraps_and_td_update_moves_target_via_polyak():
     )
     assert np.isfinite(stats["valueLoss"])
     assert any(not torch.allclose(b, a) for b, a in zip(before, target.parameters(), strict=True))
+
+
+def test_transition_buffer_stores_search_policy_targets_and_masks_gm_rows():
+    gm_batch = extract_grandmaster_transitions(_dummy_expert_data(), n_step=2)
+    gm_buf = TransitionBuffer(10, LAYOUT.observation_size, LAYOUT.columns)
+    gm_buf.add(gm_batch)
+    gm_sample = gm_buf.sample(4, np.random.default_rng(0))
+    assert gm_sample.policy_targets is not None
+    assert gm_sample.has_policy_target is not None
+    assert np.all(gm_sample.policy_targets == 0.0)
+    assert not np.any(gm_sample.has_policy_target)
+
+    probs = np.zeros((3, LAYOUT.columns), dtype=np.float32)
+    probs[0, 1] = 0.7
+    probs[0, 6] = 0.3
+    probs[1, 2] = 1.0
+    probs[2, 5] = 1.0
+    sp_batch = build_nstep_episode(
+        gm_batch.obs[:3],
+        gm_batch.next_obs[:3],
+        np.ones(3, dtype=np.float32),
+        np.array([False, False, True]),
+        n_step=2,
+        discount=0.99,
+        policy_targets_seq=probs,
+    )
+    sp_buf = TransitionBuffer(4, LAYOUT.observation_size, LAYOUT.columns)
+    sp_buf.add(sp_batch)
+    assert sp_buf.size == 3
+    sp_sample = sp_buf.sample(6, np.random.default_rng(1))
+    assert sp_sample.policy_targets is not None
+    assert sp_sample.has_policy_target is not None
+    assert np.all(sp_sample.has_policy_target)
+    assert np.allclose(sp_sample.policy_targets.sum(axis=1), 1.0)
+
+
+def test_mirror_transitions_flips_board_x_and_policy_target_columns():
+    obs = np.zeros((20, LAYOUT.observation_size), dtype=np.float32)
+    obs[:, 0] = 3.0
+    obs[:, 1] = 0.05
+    obs[:, 2] = 0.35
+    targets = np.zeros((20, LAYOUT.columns), dtype=np.float32)
+    targets[:, 1] = 0.75
+    targets[:, 2] = 0.25
+    batch = TransitionBatch(
+        obs=obs,
+        next_obs=obs.copy(),
+        returns_n=np.ones(20, dtype=np.float32),
+        gamma_n=np.full(20, 0.99, dtype=np.float32),
+        policy_targets=targets,
+        has_policy_target=np.ones(20, dtype=bool),
+    )
+    mirrored = mirror_transitions(
+        batch, LAYOUT.max_fruits, LAYOUT.fruit_fields, np.random.default_rng(0)
+    )
+    assert mirrored.policy_targets is not None
+    expected_x = 2.0 * MIRROR_AXIS_X - 0.05
+    flipped_rows = np.isclose(mirrored.obs[:, 1], expected_x)
+    assert flipped_rows.any() and (~flipped_rows).any()
+    assert np.allclose(mirrored.policy_targets[flipped_rows, LAYOUT.columns - 2], 0.75)
+    assert np.allclose(mirrored.policy_targets[flipped_rows, LAYOUT.columns - 3], 0.25)
+    assert np.allclose(mirrored.policy_targets[~flipped_rows, 1], 0.75)
+
+
+def test_td_update_policy_loss_is_zero_on_grandmaster_rows_and_positive_on_self_play():
+    torch.manual_seed(0)
+    gm_batch = extract_grandmaster_transitions(_dummy_expert_data(), n_step=2)
+    gm_buf = TransitionBuffer(10, LAYOUT.observation_size, LAYOUT.columns)
+    gm_buf.add(gm_batch)
+    empty_sp_buf = TransitionBuffer(10, LAYOUT.observation_size, LAYOUT.columns)
+
+    online = PolicyValueNet(LAYOUT)
+    target = copy.deepcopy(online)
+    anchor = copy.deepcopy(online)
+    opt = torch.optim.AdamW(online.parameters(), lr=1e-3)
+    gm_only = td_update_steps(
+        online,
+        target,
+        anchor,
+        opt,
+        gm_buf,
+        empty_sp_buf,
+        torch.device("cpu"),
+        TdConfig(batch_size=8, updates_per_round=2, gm_share=1.0, policy_weight=1.0),
+        np.random.default_rng(0),
+    )
+    assert gm_only["policyLoss"] == pytest.approx(0.0)
+
+    probs = np.zeros((len(gm_batch.returns_n), LAYOUT.columns), dtype=np.float32)
+    probs[:, 3] = 1.0
+    sp_batch = TransitionBatch(
+        obs=gm_batch.obs,
+        next_obs=gm_batch.next_obs,
+        returns_n=gm_batch.returns_n,
+        gamma_n=gm_batch.gamma_n,
+        policy_targets=probs,
+        has_policy_target=np.ones(len(gm_batch.returns_n), dtype=bool),
+    )
+    sp_buf = TransitionBuffer(10, LAYOUT.observation_size, LAYOUT.columns)
+    sp_buf.add(sp_batch)
+    mixed = td_update_steps(
+        online,
+        target,
+        anchor,
+        opt,
+        gm_buf,
+        sp_buf,
+        torch.device("cpu"),
+        TdConfig(batch_size=8, updates_per_round=2, gm_share=0.5, policy_weight=1.0),
+        np.random.default_rng(0),
+    )
+    assert mixed["policyLoss"] > 0.0

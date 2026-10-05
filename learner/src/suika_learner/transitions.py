@@ -32,6 +32,8 @@ class TransitionBatch:
     next_obs: np.ndarray  # [N, obs_size] float32 (n-step ahead observation)
     returns_n: np.ndarray  # [N] float32 (n-step discounted reward sum)
     gamma_n: np.ndarray  # [N] float32 (0.0 if terminal within n steps, else discount**k)
+    policy_targets: np.ndarray | None = None  # [N, columns] float32 search targets
+    has_policy_target: np.ndarray | None = None  # [N] bool mask (True on self-play rows)
 
 
 def _board_score_potential(obs: np.ndarray, max_fruits: int, fruit_fields: int) -> np.ndarray:
@@ -52,6 +54,7 @@ def build_nstep_episode(
     died_seq: np.ndarray,
     n_step: int,
     discount: float,
+    policy_targets_seq: np.ndarray | None = None,
 ) -> TransitionBatch:
     """Computes exact n-step (s_t, R_n, s_{t+k}, gamma^k) transitions for one episode."""
     length = len(rew_seq)
@@ -73,7 +76,8 @@ def build_nstep_episode(
         if not terminated:
             gamma_n[t] = pow_g
             boot_obs[t] = next_obs_seq[end - 1]
-    return TransitionBatch(obs_seq, boot_obs, returns_n, gamma_n)
+    has_target = np.ones(length, dtype=bool) if policy_targets_seq is not None else None
+    return TransitionBatch(obs_seq, boot_obs, returns_n, gamma_n, policy_targets_seq, has_target)
 
 
 def extract_grandmaster_transitions(
@@ -133,25 +137,46 @@ def extract_grandmaster_transitions(
 class TransitionBuffer:
     """Fixed-capacity ring buffer storing off-policy n-step transitions."""
 
-    def __init__(self, capacity: int, obs_size: int):
+    def __init__(self, capacity: int, obs_size: int, columns: int = 0):
         self.capacity = capacity
+        self.columns = columns
         self.obs = np.zeros((capacity, obs_size), dtype=np.float32)
         self.next_obs = np.zeros((capacity, obs_size), dtype=np.float32)
         self.returns_n = np.zeros(capacity, dtype=np.float32)
         self.gamma_n = np.zeros(capacity, dtype=np.float32)
+        self.policy_targets = (
+            np.zeros((capacity, columns), dtype=np.float32) if columns > 0 else None
+        )
+        self.has_policy_target = np.zeros(capacity, dtype=bool) if columns > 0 else None
         self.size = 0
         self.cursor = 0
+
+    def _resolve_targets(self, batch: TransitionBatch) -> tuple[np.ndarray, np.ndarray]:
+        count = len(batch.returns_n)
+        if batch.policy_targets is None:
+            return np.zeros((count, self.columns), dtype=np.float32), np.zeros(count, dtype=bool)
+        mask = (
+            batch.has_policy_target
+            if batch.has_policy_target is not None
+            else np.ones(count, dtype=bool)
+        )
+        return batch.policy_targets, mask
 
     def add(self, batch: TransitionBatch) -> None:
         count = len(batch.returns_n)
         if count == 0:
             return
+        targets_and_mask = self._resolve_targets(batch) if self.policy_targets is not None else None
         if count >= self.capacity:
             sl = slice(count - self.capacity, count)
             self.obs[:] = batch.obs[sl]
             self.next_obs[:] = batch.next_obs[sl]
             self.returns_n[:] = batch.returns_n[sl]
             self.gamma_n[:] = batch.gamma_n[sl]
+            if targets_and_mask is not None and self.policy_targets is not None:
+                assert self.has_policy_target is not None
+                self.policy_targets[:] = targets_and_mask[0][sl]
+                self.has_policy_target[:] = targets_and_mask[1][sl]
             self.size = self.capacity
             self.cursor = 0
             return
@@ -160,12 +185,20 @@ class TransitionBuffer:
         self.next_obs[self.cursor : self.cursor + first] = batch.next_obs[:first]
         self.returns_n[self.cursor : self.cursor + first] = batch.returns_n[:first]
         self.gamma_n[self.cursor : self.cursor + first] = batch.gamma_n[:first]
+        if targets_and_mask is not None and self.policy_targets is not None:
+            assert self.has_policy_target is not None
+            self.policy_targets[self.cursor : self.cursor + first] = targets_and_mask[0][:first]
+            self.has_policy_target[self.cursor : self.cursor + first] = targets_and_mask[1][:first]
         rem = count - first
         if rem > 0:
             self.obs[:rem] = batch.obs[first:]
             self.next_obs[:rem] = batch.next_obs[first:]
             self.returns_n[:rem] = batch.returns_n[first:]
             self.gamma_n[:rem] = batch.gamma_n[first:]
+            if targets_and_mask is not None and self.policy_targets is not None:
+                assert self.has_policy_target is not None
+                self.policy_targets[:rem] = targets_and_mask[0][first:]
+                self.has_policy_target[:rem] = targets_and_mask[1][first:]
         self.cursor = (self.cursor + count) % self.capacity
         self.size = min(self.size + count, self.capacity)
 
@@ -176,6 +209,10 @@ class TransitionBuffer:
             next_obs=self.next_obs[idx],
             returns_n=self.returns_n[idx],
             gamma_n=self.gamma_n[idx],
+            policy_targets=self.policy_targets[idx] if self.policy_targets is not None else None,
+            has_policy_target=(
+                self.has_policy_target[idx] if self.has_policy_target is not None else None
+            ),
         )
 
 
@@ -195,6 +232,21 @@ def mirror_transitions(
         return batch
     obs = batch.obs.copy()
     next_obs = batch.next_obs.copy()
-    _mirror_obs_inplace(obs[flip], max_fruits, fruit_fields)
-    _mirror_obs_inplace(next_obs[flip], max_fruits, fruit_fields)
-    return TransitionBatch(obs, next_obs, batch.returns_n, batch.gamma_n)
+    obs_flipped = obs[flip]
+    _mirror_obs_inplace(obs_flipped, max_fruits, fruit_fields)
+    obs[flip] = obs_flipped
+    next_flipped = next_obs[flip]
+    _mirror_obs_inplace(next_flipped, max_fruits, fruit_fields)
+    next_obs[flip] = next_flipped
+    policy_targets = batch.policy_targets
+    if policy_targets is not None:
+        policy_targets = policy_targets.copy()
+        policy_targets[flip] = policy_targets[flip, ::-1]
+    return TransitionBatch(
+        obs,
+        next_obs,
+        batch.returns_n,
+        batch.gamma_n,
+        policy_targets,
+        batch.has_policy_target,
+    )

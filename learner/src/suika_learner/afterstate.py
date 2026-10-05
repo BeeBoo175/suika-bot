@@ -61,9 +61,41 @@ class TdConfig:
     n_step: int = 20
     expectile: float = 0.65
     polyak_tau: float = 0.005
-    kl_weight: float = 0.50
+    kl_weight: float = 0.10
+    policy_weight: float = 1.0
     max_grad_norm: float = 1.0
     reward: RewardConfig = RewardConfig()
+
+
+def _merge_batches(parts: list[TransitionBatch], columns: int) -> TransitionBatch:
+    has_any_targets = any(p.policy_targets is not None for p in parts)
+    policy_targets: np.ndarray | None = None
+    has_policy_target: np.ndarray | None = None
+    if has_any_targets:
+        target_parts: list[np.ndarray] = []
+        mask_parts: list[np.ndarray] = []
+        for part in parts:
+            n = len(part.returns_n)
+            if part.policy_targets is not None:
+                target_parts.append(part.policy_targets)
+                mask_parts.append(
+                    part.has_policy_target
+                    if part.has_policy_target is not None
+                    else np.ones(n, dtype=bool)
+                )
+            else:
+                target_parts.append(np.zeros((n, columns), dtype=np.float32))
+                mask_parts.append(np.zeros(n, dtype=bool))
+        policy_targets = np.concatenate(target_parts, axis=0)
+        has_policy_target = np.concatenate(mask_parts, axis=0)
+    return TransitionBatch(
+        obs=np.concatenate([p.obs for p in parts], axis=0),
+        next_obs=np.concatenate([p.next_obs for p in parts], axis=0),
+        returns_n=np.concatenate([p.returns_n for p in parts], axis=0),
+        gamma_n=np.concatenate([p.gamma_n for p in parts], axis=0),
+        policy_targets=policy_targets,
+        has_policy_target=has_policy_target,
+    )
 
 
 def expectile_loss(diff: torch.Tensor, expectile: float) -> torch.Tensor:
@@ -92,7 +124,7 @@ def td_update_steps(
 
     gm_count = int(config.batch_size * config.gm_share) if gm_pool.size > 0 else 0
     sp_count = config.batch_size - gm_count
-    v_loss_sum = kl_sum = r2_sum = v_mean_sum = 0.0
+    v_loss_sum = p_loss_sum = kl_sum = r2_sum = v_mean_sum = 0.0
 
     for _ in range(config.updates_per_round):
         parts: list[TransitionBatch] = []
@@ -100,12 +132,7 @@ def td_update_steps(
             parts.append(gm_pool.sample(gm_count, rng))
         if sp_count > 0:
             parts.append(sp_pool.sample(sp_count, rng))
-        merged = TransitionBatch(
-            obs=np.concatenate([p.obs for p in parts], axis=0),
-            next_obs=np.concatenate([p.next_obs for p in parts], axis=0),
-            returns_n=np.concatenate([p.returns_n for p in parts], axis=0),
-            gamma_n=np.concatenate([p.gamma_n for p in parts], axis=0),
-        )
+        merged = _merge_batches(parts, layout.columns)
         batch = mirror_transitions(merged, layout.max_fruits, layout.fruit_fields, rng)
 
         obs_t = torch.from_numpy(batch.obs).to(device, non_blocking=True)
@@ -124,8 +151,15 @@ def td_update_steps(
         log_p = torch.log_softmax(logits.float(), dim=-1)
 
         value_loss = expectile_loss(td_target - values_f, config.expectile)
+        policy_loss = torch.zeros((), device=device, dtype=torch.float32)
+        if batch.policy_targets is not None and batch.has_policy_target is not None:
+            mask_t = torch.from_numpy(batch.has_policy_target).to(device, non_blocking=True)
+            if mask_t.any():
+                targets_t = torch.from_numpy(batch.policy_targets).to(device, non_blocking=True)
+                per_row_ce = -(targets_t * log_p).sum(dim=-1)
+                policy_loss = per_row_ce[mask_t].mean()
         kl_loss = nn.functional.kl_div(log_p, anchor_log_p, log_target=True, reduction="batchmean")
-        loss = value_loss + config.kl_weight * kl_loss
+        loss = value_loss + config.policy_weight * policy_loss + config.kl_weight * kl_loss
 
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -138,6 +172,7 @@ def td_update_steps(
                 p_tg.data.mul_(1.0 - tau).add_(p_on.data, alpha=tau)
 
         v_loss_sum += value_loss.item()
+        p_loss_sum += policy_loss.item()
         kl_sum += kl_loss.item()
         r2_sum += explained_variance(values_f.detach(), td_target)
         v_mean_sum += values_f.detach().mean().item()
@@ -145,6 +180,7 @@ def td_update_steps(
     steps = max(config.updates_per_round, 1)
     return {
         "valueLoss": v_loss_sum / steps,
+        "policyLoss": p_loss_sum / steps,
         "klLoss": kl_sum / steps,
         "tdR2": r2_sum / steps,
         "vMean": v_mean_sum / steps,
@@ -161,6 +197,7 @@ def _collect_afterstate_steps(
     steps: int,
     n_step: int,
     max_drops: int,
+    target_temp: float,
     sample_temp: float,
     next_seed: int,
     rng: np.random.Generator,
@@ -170,13 +207,14 @@ def _collect_afterstate_steps(
         network,
         device,
         search_cfg,
-        target_temperature=0.05,
+        target_temperature=target_temp,
         sample_temperature=sample_temp,
         rng=rng,
     )
     reward = search_cfg.reward
     obs_hist = np.zeros((steps, pool.size, network.layout.observation_size), dtype=np.float32)
     next_hist = np.zeros((steps, pool.size, network.layout.observation_size), dtype=np.float32)
+    prob_hist = np.zeros((steps, pool.size, network.layout.columns), dtype=np.float32)
     rew_hist = np.zeros((steps, pool.size), dtype=np.float32)
     died_hist = np.zeros((steps, pool.size), dtype=bool)
     done_hist = np.zeros((steps, pool.size), dtype=bool)
@@ -202,6 +240,7 @@ def _collect_afterstate_steps(
 
         obs_hist[t] = observations
         next_hist[t] = batch.observations
+        prob_hist[t] = probs
         rew_hist[t] = step_r
         died_hist[t] = batch.died
         done_hist[t] = done
@@ -245,17 +284,13 @@ def _collect_afterstate_steps(
                         died_hist[seg_start : t + 1, g],
                         n_step,
                         reward.discount,
+                        prob_hist[seg_start : t + 1, g],
                     )
                 )
                 seg_start = t + 1
 
     return (
-        TransitionBatch(
-            obs=np.concatenate([p.obs for p in parts], axis=0),
-            next_obs=np.concatenate([p.next_obs for p in parts], axis=0),
-            returns_n=np.concatenate([p.returns_n for p in parts], axis=0),
-            gamma_n=np.concatenate([p.gamma_n for p in parts], axis=0),
-        ),
+        _merge_batches(parts, network.layout.columns),
         observations,
         next_seed,
         ep_drops,
@@ -271,7 +306,18 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--steps", type=int, default=96, help="1-ply steps per game per round")
     parser.add_argument("--n-step", type=int, default=20, help="multi-step TD return horizon")
     parser.add_argument("--expectile", type=float, default=0.65, help="IQL upper-tail expectile")
-    parser.add_argument("--search-top-k", type=int, default=10, help="1-ply candidate columns")
+    parser.add_argument("--search-top-k", type=int, default=10, help="ply-1 candidate columns")
+    parser.add_argument(
+        "--search-ply2-k",
+        type=int,
+        default=0,
+        help="if > 0, expand top-K2 ply-2 follow-ups for self-play and in-run eval",
+    )
+    parser.add_argument("--policy-weight", type=float, default=1.0, help="search policy CE weight")
+    parser.add_argument("--kl-weight", type=float, default=0.10, help="anchor KL weight")
+    parser.add_argument(
+        "--target-temp", type=float, default=0.005, help="softmax temperature for search targets"
+    )
     parser.add_argument("--sample-temp", type=float, default=0.015)
     parser.add_argument("--gm-share", type=float, default=0.40, help="grandmaster batch share")
     parser.add_argument("--buffer-size", type=int, default=400_000)
@@ -293,7 +339,11 @@ def _arguments() -> argparse.Namespace:
 
 def _empty_learner_stats() -> dict:
     nan = float("nan")
-    return {"valueLoss": nan, "klLoss": nan, "tdR2": nan, "vMean": nan}
+    return {"valueLoss": nan, "policyLoss": nan, "klLoss": nan, "tdR2": nan, "vMean": nan}
+
+
+def _search_tag(cfg: SearchConfig) -> str:
+    return f"2-ply {cfg.top_k}x{cfg.ply2_top_k}" if cfg.ply2_top_k > 0 else f"1-ply top-{cfg.top_k}"
 
 
 def _evaluate(
@@ -332,17 +382,24 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
         gm_share=args.gm_share,
         n_step=args.n_step,
         expectile=args.expectile,
+        kl_weight=args.kl_weight,
+        policy_weight=args.policy_weight,
     )
-    search_cfg = SearchConfig(top_k=args.search_top_k, ply2_top_k=0)
+    search_cfg = SearchConfig(top_k=args.search_top_k, ply2_top_k=args.search_ply2_k)
+    search_tag = _search_tag(search_cfg)
     optimizer = torch.optim.AdamW(
         online.parameters(), lr=td_cfg.learning_rate, weight_decay=td_cfg.weight_decay
     )
 
     data = load(default_dataset(DEFAULT_COLUMNS))
     gm_trans = extract_grandmaster_transitions(data, td_cfg.reward, n_step=td_cfg.n_step)
-    gm_pool = TransitionBuffer(len(gm_trans.returns_n), online.layout.observation_size)
+    gm_pool = TransitionBuffer(
+        len(gm_trans.returns_n), online.layout.observation_size, online.layout.columns
+    )
     gm_pool.add(gm_trans)
-    sp_pool = TransitionBuffer(args.buffer_size, online.layout.observation_size)
+    sp_pool = TransitionBuffer(
+        args.buffer_size, online.layout.observation_size, online.layout.columns
+    )
     sampler = StartSampler(data, args.late_share, np.random.default_rng(args.seed))
 
     eval_seeds = list(range(EVAL_FIRST_SEED, EVAL_FIRST_SEED + args.eval_seeds))
@@ -358,7 +415,8 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
     log.info(
         SOURCE,
         f"starting Afterstate IQL-TD: workers={workers}, games={args.games}, "
-        f"top_k={args.search_top_k}, n_step={args.n_step}, expectile={args.expectile}, "
+        f"search={search_tag}, n_step={args.n_step}, expectile={args.expectile}, "
+        f"policy_w={args.policy_weight}, kl_w={args.kl_weight}, "
         f"gm_transitions={gm_pool.size:,}, gm_share={args.gm_share}, lr={args.lr}, "
         f"eval {args.eval_seeds} games every {args.eval_every} rounds, "
         f"min gain {args.min_gain} drops, patience {args.patience}",
@@ -370,7 +428,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
     ):
         base_recs = _evaluate(pool, actor, device, search_cfg, eval_seeds, args.max_drops)
         best_mean = float(np.mean([r.drops for r in base_recs]))
-        log.info(SOURCE, describe("round 0 (init 1-ply)", base_recs))
+        log.info(SOURCE, describe(f"round 0 (init {search_tag})", base_recs))
         live_view.record_evaluation(0, summarise(base_recs, len(eval_seeds)), True, 0)
 
         seeds = list(range(next_seed, next_seed + pool.size))
@@ -396,6 +454,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 args.steps,
                 args.n_step,
                 args.max_drops,
+                args.target_temp,
                 args.sample_temp,
                 next_seed,
                 rng,
@@ -429,7 +488,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 done_chunk=watched_chunk["done_chunk"],
                 network=actor,
                 device=device,
-                label=f"Afterstate TD R{r} (1-ply top-{search_cfg.top_k})",
+                label=f"Afterstate TD R{r} ({search_tag})",
                 critic_r2=stats["tdR2"],
                 value_mse=stats["valueLoss"],
             )
@@ -439,8 +498,8 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 SOURCE,
                 f"round {r}/{args.rounds} ({dt:.1f}s): collected {len(sp_batch.returns_n):,} "
                 f"(buf {sp_pool.size:,}), {len(ep_drops)} games (med {med:.0f}); "
-                f"v_loss {stats['valueLoss']:.5f}, td_R2 {stats['tdR2']:.3f}, "
-                f"v_mean {stats['vMean']:.3f}, kl {stats['klLoss']:.4f}",
+                f"v_loss {stats['valueLoss']:.5f}, p_loss {stats['policyLoss']:.4f}, "
+                f"td_R2 {stats['tdR2']:.3f}, v_mean {stats['vMean']:.3f}, kl {stats['klLoss']:.4f}",
             )
             if r % args.eval_every != 0:
                 continue
@@ -462,7 +521,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
             live_view.record_evaluation(r, summarise(recs, len(eval_seeds)), improved, no_gain)
             log.info(
                 SOURCE,
-                describe(f"round {r} (1-ply)", recs)
+                describe(f"round {r} ({search_tag})", recs)
                 + ("; NEW BEST saved" if improved else f"; no gain {no_gain}/{args.patience}"),
             )
             seeds = list(range(next_seed, next_seed + pool.size))
@@ -483,7 +542,8 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
     live_view.record_stop(stop_reason, last_round)
     log.info(
         SOURCE,
-        f"stopped ({stop_reason}); best 1-ply mean {best_mean:.1f}, saved in {run_dir / BEST_FILE}",
+        f"stopped ({stop_reason}); best {search_tag} mean {best_mean:.1f}, "
+        f"saved in {run_dir / BEST_FILE}",
     )
 
 
