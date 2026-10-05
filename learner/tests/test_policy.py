@@ -9,11 +9,15 @@ from suika_learner.log import Log
 from suika_learner.model import NetworkConfig, PolicyValueNet, load_network, save_network
 from suika_learner.play_check import (
     GameRecord,
+    compare,
+    count_watermelons,
     describe,
     greedy_policy,
     paired_interval,
+    paired_p10_interval,
     play,
     random_policy,
+    score_verdict,
 )
 
 LAYOUT = ObservationLayout(
@@ -187,17 +191,56 @@ def test_paired_interval_brackets_a_clear_difference():
     assert 6 < low < 7 < high < 8
 
 
+def test_paired_p10_interval_brackets_a_tail_shift():
+    base = np.linspace(2000.0, 4000.0, 100)
+    better = base + 300.0
+    diff, low, high = paired_p10_interval(better, base, seed=0)
+    assert diff == pytest.approx(300.0)
+    assert 299.0 <= low <= 300.0 <= high <= 301.0
+
+
+def test_count_watermelons_reads_only_type_eleven_slots():
+    batch = np.stack(
+        [
+            observation([]),
+            observation([(10, 0.10, 0.35), (9, 0.20, 0.35)]),
+            observation([(11, 0.14, 0.34), (4, 0.08, 0.39)]),
+            observation([(11, 0.09, 0.34), (10, 0.15, 0.35), (11, 0.21, 0.34)]),
+        ]
+    )
+    counts = count_watermelons(batch, LAYOUT)
+    assert counts.tolist() == [0, 0, 1, 2]
+
+
 def test_describe_reports_tail_scores_and_watermelon_thresholds():
     records = [
-        GameRecord(seed=1, drops=200, score=2100.0, capped=False),
-        GameRecord(seed=2, drops=310, score=3200.0, capped=False),
-        GameRecord(seed=3, drops=520, score=5800.0, capped=False),
+        GameRecord(seed=1, drops=200, score=2100.0, capped=False, watermelons=0),
+        GameRecord(seed=2, drops=310, score=3200.0, capped=False, watermelons=1),
+        GameRecord(seed=3, drops=520, score=5800.0, capped=False, watermelons=2),
     ]
-    summary = describe("player", records)
+    summary = describe("player", records, wall_seconds=10.3)
     assert "max 520" in summary
+    assert "p10 2320" in summary
     assert "max 5800" in summary
     assert ">=3k 2/3" in summary
     assert ">=5.5k 1/3" in summary
+    assert "melons >=1 2/3" in summary
+    assert ">=2 1/3" in summary
+    assert "wall 10.3s" in summary
+
+
+def test_compare_reports_score_interval_and_verdict():
+    player = [GameRecord(seed=i, drops=300 + i, score=3500.0 + i, capped=False) for i in range(20)]
+    baseline = [
+        GameRecord(seed=i, drops=250 + i, score=3000.0 + i, capped=False) for i in range(20)
+    ]
+    report = compare(player, baseline)
+    assert "score per game: mean +500" in report
+    assert "score check: PASS" in report
+    assert "drops check: PASS" in report
+    assert score_verdict(10.0, 200.0) == "PASS"
+    assert score_verdict(-50.0, 80.0) == "FAIL"
+    assert score_verdict(-20.0, 150.0) == "UNCLEAR"
 
 
 def test_play_records_one_game_per_seed_on_real_workers():

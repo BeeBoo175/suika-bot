@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +21,7 @@ import numpy as np
 import torch
 
 from suika_learner.env_pool import EnvPool
-from suika_learner.expert_data import DEFAULT_COLUMNS, default_dataset, load
+from suika_learner.expert_data import DEFAULT_COLUMNS, ObservationLayout, default_dataset, load
 from suika_learner.imitation import default_model
 from suika_learner.log import Log
 from suika_learner.model import (
@@ -38,6 +39,8 @@ BOOTSTRAP_SAMPLES = 4000
 SPARE_CORES = 2
 THROWAWAY_SEED = -1
 LATE_START_SEED = 7
+WATERMELON_TYPE = 11
+SCORE_FAIL_UPPER_BOUND = 100.0
 Policy = Callable[[np.ndarray], np.ndarray]
 
 
@@ -47,6 +50,13 @@ class GameRecord:
     drops: int
     score: float
     capped: bool
+    watermelons: int = 0
+
+
+def count_watermelons(observations: np.ndarray, layout: ObservationLayout) -> np.ndarray:
+    """Counts type-11 (watermelon) fruits currently on the board for each row in `observations`."""
+    fruit_types = observations[:, 0 : layout.max_fruits * layout.fruit_fields : layout.fruit_fields]
+    return np.sum(fruit_types == WATERMELON_TYPE, axis=1, dtype=np.int64)
 
 
 def play(
@@ -70,11 +80,16 @@ def play(
 
     observations = reset(list(range(pool.size)))
     scores = np.zeros(pool.size)
+    prev_melons = count_watermelons(observations, pool.layout)
+    watermelons = np.zeros(pool.size, dtype=np.int64)
     records: list[GameRecord] = []
     while len(records) < len(seeds):
         batch = pool.step(policy(observations))
         observations = batch.observations
         scores += batch.score_gain
+        next_melons = count_watermelons(observations, pool.layout)
+        watermelons += np.maximum(next_melons - prev_melons, 0)
+        prev_melons = next_melons
         finished = np.flatnonzero(batch.died | (batch.drops >= max_drops)).tolist()
         for game in finished:
             if current[game] is not None:
@@ -84,12 +99,15 @@ def play(
                         int(batch.drops[game]),
                         float(scores[game]),
                         not batch.died[game],
+                        int(watermelons[game]),
                     )
                 )
             current[game] = queue.pop(0) if queue else None
             scores[game] = 0
+            watermelons[game] = 0
         if finished:
             observations[finished] = reset(finished)
+            prev_melons[finished] = count_watermelons(observations[finished], pool.layout)
             log.info(SOURCE, f"{len(records)}/{len(seeds)} games done")
     return sorted(records, key=lambda record: record.seed)
 
@@ -147,30 +165,74 @@ def paired_interval(differences: np.ndarray, seed: int = 0) -> tuple[float, floa
     return float(np.percentile(means, 2.5)), float(np.percentile(means, 97.5))
 
 
-def describe(name: str, records: list[GameRecord]) -> str:
+def paired_p10_interval(
+    player_values: np.ndarray, baseline_values: np.ndarray, seed: int = 0
+) -> tuple[float, float, float]:
+    """Paired bootstrap 95% interval for p10(player) - p10(baseline) over resampled seeds."""
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(player_values), size=(BOOTSTRAP_SAMPLES, len(player_values)))
+    p10_diff = np.percentile(player_values[idx], 10, axis=1) - np.percentile(
+        baseline_values[idx], 10, axis=1
+    )
+    point = float(np.percentile(player_values, 10) - np.percentile(baseline_values, 10))
+    return point, float(np.percentile(p10_diff, 2.5)), float(np.percentile(p10_diff, 97.5))
+
+
+def describe(name: str, records: list[GameRecord], wall_seconds: float | None = None) -> str:
     drops = np.array([record.drops for record in records])
     scores = np.array([record.score for record in records])
+    melons = np.array([record.watermelons for record in records])
     capped = sum(record.capped for record in records)
     over_3k = int((scores >= 3000).sum())
     over_5500 = int((scores >= 5500).sum())
+    melons_1 = int((melons >= 1).sum())
+    melons_2 = int((melons >= 2).sum())
+    timing = ""
+    if wall_seconds is not None and drops.sum() > 0:
+        ms_per_drop = (wall_seconds * 1000.0) / float(drops.sum())
+        timing = f"; wall {wall_seconds:.1f}s ({ms_per_drop:.2f} ms/drop)"
     return (
         f"{name}: drops survived mean {drops.mean():.0f}, median {np.median(drops):.0f}, "
         f"p10 {np.percentile(drops, 10):.0f}, p90 {np.percentile(drops, 90):.0f}, "
-        f"max {drops.max():.0f}; score mean {scores.mean():.0f}, "
-        f"p90 {np.percentile(scores, 90):.0f}, max {scores.max():.0f}, "
-        f">=3k {over_3k}/{len(records)}, >=5.5k {over_5500}/{len(records)}; "
-        f"{capped} of {len(records)} reached the cap"
+        f"max {drops.max():.0f}; score mean {scores.mean():.0f}, median {np.median(scores):.0f}, "
+        f"p10 {np.percentile(scores, 10):.0f}, p90 {np.percentile(scores, 90):.0f}, "
+        f"max {scores.max():.0f}, >=3k {over_3k}/{len(records)}, "
+        f">=5.5k {over_5500}/{len(records)}, "
+        f"melons >=1 {melons_1}/{len(records)}, >=2 {melons_2}/{len(records)}; "
+        f"{capped} of {len(records)} reached the cap{timing}"
     )
+
+
+def score_verdict(low: float, high: float) -> str:
+    if low > 0:
+        return "PASS"
+    if high < SCORE_FAIL_UPPER_BOUND:
+        return "FAIL"
+    return "UNCLEAR"
 
 
 def compare(player: list[GameRecord], baseline: list[GameRecord]) -> str:
-    differences = np.array([a.drops - b.drops for a, b in zip(player, baseline, strict=True)])
-    low, high = paired_interval(differences)
-    verdict = "PASS" if low > 0 else "FAIL"
+    drop_diffs = np.array([a.drops - b.drops for a, b in zip(player, baseline, strict=True)])
+    drop_low, drop_high = paired_interval(drop_diffs)
+    drop_verdict = "PASS" if drop_low > 0 else "FAIL"
+    player_scores = np.array([a.score for a in player], dtype=np.float64)
+    baseline_scores = np.array([b.score for b in baseline], dtype=np.float64)
+    score_diffs = player_scores - baseline_scores
+    score_low, score_high = paired_interval(score_diffs)
+    verdict = score_verdict(score_low, score_high)
+    p10_diff, p10_low, p10_high = paired_p10_interval(player_scores, baseline_scores)
     return (
-        f"player minus baseline, drops survived per game: mean {differences.mean():+.0f} "
-        f"[{low:+.0f}, {high:+.0f}]; check: {verdict}"
+        f"player minus baseline, score per game: mean {score_diffs.mean():+.0f} "
+        f"[{score_low:+.0f}, {score_high:+.0f}] (score check: {verdict}); "
+        f"p10 score: {p10_diff:+.0f} [{p10_low:+.0f}, {p10_high:+.0f}]; "
+        f"drops survived per game: mean {drop_diffs.mean():+.0f} "
+        f"[{drop_low:+.0f}, {drop_high:+.0f}] (drops check: {drop_verdict})"
     )
+
+
+def _build_search_label(model_label: str, top_k: int, ply2_k: int) -> str:
+    depth_tag = f"2-ply {top_k}x{ply2_k}" if ply2_k > 0 else f"1-ply top-{top_k}"
+    return f"{model_label} ({depth_tag})"
 
 
 def main() -> None:
@@ -212,6 +274,24 @@ def main() -> None:
         help="average 0-ply logits with their left-right mirrored board",
     )
     parser.add_argument(
+        "--baseline-search-top-k",
+        type=int,
+        default=0,
+        help="if > 0 with --baseline, run search_policy over the top-K ply-1 columns for baseline",
+    )
+    parser.add_argument(
+        "--baseline-search-ply2-k",
+        type=int,
+        default=0,
+        help="if > 0 with --baseline-search-top-k, expand top-K2 ply-2 follow-ups for baseline",
+    )
+    parser.add_argument(
+        "--baseline-prior-weight",
+        type=float,
+        default=0.02,
+        help="policy log-prior tie-breaker weight during baseline search",
+    )
+    parser.add_argument(
         "--baseline-mirror-tta",
         action="store_true",
         help="also enable mirror-tta for the baseline model",
@@ -243,31 +323,48 @@ def main() -> None:
                     prior_weight=args.prior_weight,
                 ),
             )
-            depth_tag = (
-                f"2-ply {args.search_top_k}x{args.search_ply2_k}"
-                if args.search_ply2_k > 0
-                else f"1-ply top-{args.search_top_k}"
-            )
-            player_label = f"{model_label} ({depth_tag})"
+            player_label = _build_search_label(model_label, args.search_top_k, args.search_ply2_k)
         else:
             player_policy = greedy_policy(networks, device, mirror_tta=args.mirror_tta)
             tta_tag = " (mirror-tta)" if args.mirror_tta else ""
             player_label = f"{model_label}{tta_tag}"
         log.info(SOURCE, f"player {player_label}: {args.seeds} empty and {args.late} late games")
+        player_start = time.monotonic()
         player = play(pool, player_policy, seeds, args.max_drops, log, starts)
+        player_seconds = time.monotonic() - player_start
         if args.baseline:
-            baseline_policy = greedy_policy(
-                load_network(args.baseline, device), device, mirror_tta=args.baseline_mirror_tta
-            )
-            base_tta = " (mirror-tta)" if args.baseline_mirror_tta else ""
-            baseline_name = f"{args.baseline.name}{base_tta}"
+            baseline_net = load_network(args.baseline, device)
+            if args.baseline_search_top_k > 0:
+                baseline_policy = search_policy(
+                    pool,
+                    baseline_net,
+                    device,
+                    SearchConfig(
+                        top_k=args.baseline_search_top_k,
+                        ply2_top_k=args.baseline_search_ply2_k,
+                        prior_weight=args.baseline_prior_weight,
+                    ),
+                )
+                baseline_name = _build_search_label(
+                    args.baseline.name,
+                    args.baseline_search_top_k,
+                    args.baseline_search_ply2_k,
+                )
+            else:
+                baseline_policy = greedy_policy(
+                    baseline_net, device, mirror_tta=args.baseline_mirror_tta
+                )
+                base_tta = " (mirror-tta)" if args.baseline_mirror_tta else ""
+                baseline_name = f"{args.baseline.name}{base_tta}"
         else:
             baseline_policy = random_policy(pool.layout.columns, 0)
             baseline_name = "random columns"
         log.info(SOURCE, f"baseline {baseline_name} on the same games")
+        baseline_start = time.monotonic()
         baseline = play(pool, baseline_policy, seeds, args.max_drops, log, starts)
-    log.info(SOURCE, describe("player", player))
-    log.info(SOURCE, describe("baseline", baseline))
+        baseline_seconds = time.monotonic() - baseline_start
+    log.info(SOURCE, describe("player", player, player_seconds))
+    log.info(SOURCE, describe("baseline", baseline, baseline_seconds))
     log.info(SOURCE, compare(player, baseline))
 
 
