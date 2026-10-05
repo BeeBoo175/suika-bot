@@ -18,6 +18,7 @@ import argparse
 import copy
 import time
 import traceback
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -26,48 +27,28 @@ import torch
 from torch import nn
 
 from suika_learner.env_pool import REPO_ROOT, EnvPool
-from suika_learner.expert_data import DEFAULT_COLUMNS, ExpertData, default_dataset, load
+from suika_learner.expert_data import DEFAULT_COLUMNS, default_dataset, load
 from suika_learner.hardware import configure_torch_runtime, plan_resources
 from suika_learner.imitation import default_model
 from suika_learner.live_view import WATCHED_SLOTS, LiveView
 from suika_learner.log import Log
-from suika_learner.model import (
-    LEFT_WALL_INNER_X,
-    RIGHT_WALL_INNER_X,
-    PolicyValueNet,
-    load_network,
-    pick_device,
-    save_network,
-)
+from suika_learner.model import PolicyValueNet, load_network, pick_device, save_network
 from suika_learner.play_check import describe, play
 from suika_learner.ppo import explained_variance
 from suika_learner.practice import BEST_FILE, LOG_FILE, StopRequest, summarise
 from suika_learner.rollout import RewardConfig
 from suika_learner.search import SearchConfig, search_policy, search_policy_with_targets
 from suika_learner.starts import StartSampler
+from suika_learner.transitions import (
+    TransitionBatch,
+    TransitionBuffer,
+    build_nstep_episode,
+    extract_grandmaster_transitions,
+    mirror_transitions,
+)
 
 SOURCE = "afterstate"
 EVAL_FIRST_SEED = 200_000
-MIRROR_AXIS_X = 0.5 * (LEFT_WALL_INNER_X + RIGHT_WALL_INNER_X)
-
-
-def _cumulative_merge_table(size: int = 32) -> np.ndarray:
-    """Cumulative merge score embodied in a fruit of type k (k=1..11, 0 for empty)."""
-    table = np.zeros(size, dtype=np.float64)
-    for tier in range(2, 12):
-        table[tier] = 2.0 * table[tier - 1] + (tier * (tier - 1)) / 2.0
-    return table
-
-
-_CUMULATIVE_SCORE = _cumulative_merge_table()
-
-
-@dataclass(frozen=True)
-class TransitionBatch:
-    obs: np.ndarray  # [N, obs_size] float32
-    next_obs: np.ndarray  # [N, obs_size] float32 (n-step ahead observation)
-    returns_n: np.ndarray  # [N] float32 (n-step discounted reward sum)
-    gamma_n: np.ndarray  # [N] float32 (0.0 if terminal within n steps, else discount**k)
 
 
 @dataclass(frozen=True)
@@ -83,172 +64,6 @@ class TdConfig:
     kl_weight: float = 0.50
     max_grad_norm: float = 1.0
     reward: RewardConfig = RewardConfig()
-
-
-def _board_score_potential(obs: np.ndarray, max_fruits: int, fruit_fields: int) -> np.ndarray:
-    slots = obs[:, : max_fruits * fruit_fields].reshape(-1, max_fruits, fruit_fields)
-    types = np.clip(slots[:, :, 0].astype(np.int32), 0, len(_CUMULATIVE_SCORE) - 1)
-    return _CUMULATIVE_SCORE[types].sum(axis=1)
-
-
-def _board_fruit_counts(obs: np.ndarray, max_fruits: int, fruit_fields: int) -> np.ndarray:
-    slots = obs[:, : max_fruits * fruit_fields].reshape(-1, max_fruits, fruit_fields)
-    return (slots[:, :, 0] > 0).sum(axis=1)
-
-
-def _build_nstep_episode(
-    obs_seq: np.ndarray,
-    next_obs_seq: np.ndarray,
-    rew_seq: np.ndarray,
-    died_seq: np.ndarray,
-    n_step: int,
-    discount: float,
-) -> TransitionBatch:
-    """Computes exact n-step (s_t, R_n, s_{t+k}, gamma^k) transitions for one episode."""
-    length = len(rew_seq)
-    returns_n = np.zeros(length, dtype=np.float32)
-    gamma_n = np.zeros(length, dtype=np.float32)
-    boot_obs = np.zeros_like(obs_seq)
-    for t in range(length):
-        acc = 0.0
-        pow_g = 1.0
-        end = min(t + n_step, length)
-        terminated = False
-        for k in range(t, end):
-            acc += pow_g * float(rew_seq[k])
-            pow_g *= discount
-            if died_seq[k]:
-                terminated = True
-                break
-        returns_n[t] = acc
-        if not terminated:
-            gamma_n[t] = pow_g
-            boot_obs[t] = next_obs_seq[end - 1]
-    return TransitionBatch(obs_seq, boot_obs, returns_n, gamma_n)
-
-
-def extract_grandmaster_transitions(
-    data: ExpertData, reward: RewardConfig | None = None, n_step: int = 20
-) -> TransitionBatch:
-    """Builds exact n-step transitions with merge-score rewards from recorded expert games."""
-    reward = reward or RewardConfig()
-    n = len(data.observations)
-    layout = data.layout
-    same_next = np.zeros(n, dtype=bool)
-    same_next[:-1] = data.games[:-1] == data.games[1:]
-
-    next_obs = np.empty_like(data.observations)
-    next_obs[:-1] = data.observations[1:]
-    next_obs[-1] = data.observations[-1]
-    next_obs[~same_next] = 0.0
-
-    pot_now = _board_score_potential(data.observations, layout.max_fruits, layout.fruit_fields)
-    pot_next = _board_score_potential(next_obs, layout.max_fruits, layout.fruit_fields)
-    held_idx = layout.max_fruits * layout.fruit_fields
-    held_types = np.clip(
-        data.observations[:, held_idx].astype(np.int32), 0, len(_CUMULATIVE_SCORE) - 1
-    )
-    raw_delta = pot_next - pot_now - _CUMULATIVE_SCORE[held_types]
-    score_gain = np.where(raw_delta < -1000.0, 66.0, np.maximum(raw_delta, 0.0))
-
-    counts_next = _board_fruit_counts(next_obs, layout.max_fruits, layout.fruit_fields)
-    clutter = np.maximum(counts_next - reward.clutter_threshold, 0) * reward.clutter_penalty
-    alive_r = (1.0 + reward.score_weight * score_gain - clutter) * reward.reward_scale
-    death_r = -reward.death_penalty * reward.reward_scale
-    step_rewards = np.where(same_next, alive_r, death_r).astype(np.float32)
-    step_died = ~same_next
-
-    # Split into contiguous game segments and compute exact n-step returns per game.
-    boundaries = np.flatnonzero(~same_next) + 1
-    starts = np.concatenate([[0], boundaries[:-1]])
-    parts = [
-        _build_nstep_episode(
-            data.observations[s:e],
-            next_obs[s:e],
-            step_rewards[s:e],
-            step_died[s:e],
-            n_step,
-            reward.discount,
-        )
-        for s, e in zip(starts.tolist(), boundaries.tolist(), strict=True)
-        if e > s
-    ]
-    return TransitionBatch(
-        obs=np.concatenate([p.obs for p in parts], axis=0),
-        next_obs=np.concatenate([p.next_obs for p in parts], axis=0),
-        returns_n=np.concatenate([p.returns_n for p in parts], axis=0),
-        gamma_n=np.concatenate([p.gamma_n for p in parts], axis=0),
-    )
-
-
-class TransitionBuffer:
-    """Fixed-capacity ring buffer storing off-policy n-step transitions."""
-
-    def __init__(self, capacity: int, obs_size: int):
-        self.capacity = capacity
-        self.obs = np.zeros((capacity, obs_size), dtype=np.float32)
-        self.next_obs = np.zeros((capacity, obs_size), dtype=np.float32)
-        self.returns_n = np.zeros(capacity, dtype=np.float32)
-        self.gamma_n = np.zeros(capacity, dtype=np.float32)
-        self.size = 0
-        self.cursor = 0
-
-    def add(self, batch: TransitionBatch) -> None:
-        count = len(batch.returns_n)
-        if count == 0:
-            return
-        if count >= self.capacity:
-            sl = slice(count - self.capacity, count)
-            self.obs[:] = batch.obs[sl]
-            self.next_obs[:] = batch.next_obs[sl]
-            self.returns_n[:] = batch.returns_n[sl]
-            self.gamma_n[:] = batch.gamma_n[sl]
-            self.size = self.capacity
-            self.cursor = 0
-            return
-        first = min(count, self.capacity - self.cursor)
-        self.obs[self.cursor : self.cursor + first] = batch.obs[:first]
-        self.next_obs[self.cursor : self.cursor + first] = batch.next_obs[:first]
-        self.returns_n[self.cursor : self.cursor + first] = batch.returns_n[:first]
-        self.gamma_n[self.cursor : self.cursor + first] = batch.gamma_n[:first]
-        rem = count - first
-        if rem > 0:
-            self.obs[:rem] = batch.obs[first:]
-            self.next_obs[:rem] = batch.next_obs[first:]
-            self.returns_n[:rem] = batch.returns_n[first:]
-            self.gamma_n[:rem] = batch.gamma_n[first:]
-        self.cursor = (self.cursor + count) % self.capacity
-        self.size = min(self.size + count, self.capacity)
-
-    def sample(self, count: int, rng: np.random.Generator) -> TransitionBatch:
-        idx = rng.integers(0, self.size, size=count)
-        return TransitionBatch(
-            obs=self.obs[idx],
-            next_obs=self.next_obs[idx],
-            returns_n=self.returns_n[idx],
-            gamma_n=self.gamma_n[idx],
-        )
-
-
-def _mirror_obs_inplace(obs: np.ndarray, max_fruits: int, fruit_fields: int) -> None:
-    slots = obs[:, : max_fruits * fruit_fields].reshape(-1, max_fruits, fruit_fields)
-    present = slots[:, :, 0] > 0
-    slots[:, :, 1] = np.where(present, 2.0 * MIRROR_AXIS_X - slots[:, :, 1], slots[:, :, 1])
-    obs[:, : max_fruits * fruit_fields] = slots.reshape(-1, max_fruits * fruit_fields)
-
-
-def _mirror_transitions(
-    batch: TransitionBatch, max_fruits: int, fruit_fields: int, rng: np.random.Generator
-) -> TransitionBatch:
-    """Randomly horizontally mirrors 50% of transitions for exact left-right symmetry."""
-    flip = rng.random(len(batch.returns_n)) < 0.5
-    if not flip.any():
-        return batch
-    obs = batch.obs.copy()
-    next_obs = batch.next_obs.copy()
-    _mirror_obs_inplace(obs[flip], max_fruits, fruit_fields)
-    _mirror_obs_inplace(next_obs[flip], max_fruits, fruit_fields)
-    return TransitionBatch(obs, next_obs, batch.returns_n, batch.gamma_n)
 
 
 def expectile_loss(diff: torch.Tensor, expectile: float) -> torch.Tensor:
@@ -291,7 +106,7 @@ def td_update_steps(
             returns_n=np.concatenate([p.returns_n for p in parts], axis=0),
             gamma_n=np.concatenate([p.gamma_n for p in parts], axis=0),
         )
-        batch = _mirror_transitions(merged, layout.max_fruits, layout.fruit_fields, rng)
+        batch = mirror_transitions(merged, layout.max_fruits, layout.fruit_fields, rng)
 
         obs_t = torch.from_numpy(batch.obs).to(device, non_blocking=True)
         next_t = torch.from_numpy(batch.next_obs).to(device, non_blocking=True)
@@ -423,7 +238,7 @@ def _collect_afterstate_steps(
         for t in range(steps):
             if done_hist[t, g] or t == steps - 1:
                 parts.append(
-                    _build_nstep_episode(
+                    build_nstep_episode(
                         obs_hist[seg_start : t + 1, g],
                         next_hist[seg_start : t + 1, g],
                         rew_hist[seg_start : t + 1, g],
@@ -466,11 +281,31 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--eval-every", type=int, default=5)
     parser.add_argument("--eval-seeds", type=int, default=64)
     parser.add_argument("--patience", type=int, default=4)
+    parser.add_argument(
+        "--min-gain", type=float, default=2.0, help="drops a test must beat the best by"
+    )
     parser.add_argument("--max-drops", type=int, default=1000)
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--games", type=int, default=6)
     parser.add_argument("--seed", type=int, default=0)
     return parser.parse_args()
+
+
+def _empty_learner_stats() -> dict:
+    nan = float("nan")
+    return {"valueLoss": nan, "klLoss": nan, "tdR2": nan, "vMean": nan}
+
+
+def _evaluate(
+    pool: EnvPool,
+    network: PolicyValueNet,
+    device: torch.device,
+    search_cfg: SearchConfig,
+    seeds: list[int],
+    max_drops: int,
+) -> list:
+    policy = search_policy(pool, network, device, search_cfg)
+    return play(pool, policy, seeds, max_drops, Log(echo=False))
 
 
 def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
@@ -480,10 +315,15 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
     workers = args.workers if args.workers is not None else resources.workers
     device = pick_device()
     rng = np.random.default_rng(args.seed)
+    # numpy generators are not thread-safe, so the learner thread samples batches with its own.
+    learner_rng = np.random.default_rng(args.seed + 1)
 
     online = load_network(args.init, device)
     target = copy.deepcopy(online).to(device).eval()
     anchor = copy.deepcopy(online).to(device).eval()
+    # Self-play and tests run on this copy so the learner thread can update `online` meanwhile;
+    # it is refreshed after every round, so self-play lags the learner by one round.
+    actor = copy.deepcopy(online).to(device).eval()
     save_network(online, run_dir / BEST_FILE, {"round": 0, "init": str(args.init)})
 
     td_cfg = TdConfig(
@@ -513,17 +353,22 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
     stop_reason = "round limit"
     run_started = time.monotonic()
     last_round = 0
+    pending: Future | None = None
 
     log.info(
         SOURCE,
         f"starting Afterstate IQL-TD: workers={workers}, games={args.games}, "
         f"top_k={args.search_top_k}, n_step={args.n_step}, expectile={args.expectile}, "
-        f"gm_transitions={gm_pool.size:,}, gm_share={args.gm_share}, lr={args.lr}",
+        f"gm_transitions={gm_pool.size:,}, gm_share={args.gm_share}, lr={args.lr}, "
+        f"eval {args.eval_seeds} games every {args.eval_every} rounds, "
+        f"min gain {args.min_gain} drops, patience {args.patience}",
     )
 
-    with EnvPool(workers, args.games, online.layout.columns, log) as pool:
-        eval_policy = search_policy(pool, online, device, search_cfg)
-        base_recs = play(pool, eval_policy, eval_seeds, args.max_drops, Log(echo=False))
+    with (
+        EnvPool(workers, args.games, online.layout.columns, log) as pool,
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="td-learner") as learner,
+    ):
+        base_recs = _evaluate(pool, actor, device, search_cfg, eval_seeds, args.max_drops)
         best_mean = float(np.mean([r.drops for r in base_recs]))
         log.info(SOURCE, describe("round 0 (init 1-ply)", base_recs))
         live_view.record_evaluation(0, summarise(base_recs, len(eval_seeds)), True, 0)
@@ -540,9 +385,10 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 stop_reason = "stop signal"
                 break
             t0 = time.monotonic()
+            # Physics and inference for this round overlap the previous round's TD updates.
             sp_batch, observations, next_seed, ep_drops, watched_chunk = _collect_afterstate_steps(
                 pool,
-                online,
+                actor,
                 observations,
                 sampler,
                 device,
@@ -554,9 +400,21 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 next_seed,
                 rng,
             )
+            stats = pending.result() if pending is not None else _empty_learner_stats()
+            actor.load_state_dict(online.state_dict())
+            actor.eval()
             sp_pool.add(sp_batch)
-            stats = td_update_steps(
-                online, target, anchor, optimizer, gm_pool, sp_pool, device, td_cfg, rng
+            pending = learner.submit(
+                td_update_steps,
+                online,
+                target,
+                anchor,
+                optimizer,
+                gm_pool,
+                sp_pool,
+                device,
+                td_cfg,
+                learner_rng,
             )
             live_view.record_search_chunk(
                 chunk_id=r,
@@ -569,7 +427,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 prob_chunk=watched_chunk["prob_chunk"],
                 gain_chunk=watched_chunk["gain_chunk"],
                 done_chunk=watched_chunk["done_chunk"],
-                network=online,
+                network=actor,
                 device=device,
                 label=f"Afterstate TD R{r} (1-ply top-{search_cfg.top_k})",
                 critic_r2=stats["tdR2"],
@@ -584,38 +442,43 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 f"v_loss {stats['valueLoss']:.5f}, td_R2 {stats['tdR2']:.3f}, "
                 f"v_mean {stats['vMean']:.3f}, kl {stats['klLoss']:.4f}",
             )
-            if r % args.eval_every == 0:
-                eval_policy = search_policy(pool, online, device, search_cfg)
-                recs = play(pool, eval_policy, eval_seeds, args.max_drops, Log(echo=False))
-                mean_drops = float(np.mean([rec.drops for rec in recs]))
-                improved = mean_drops > best_mean + 2.0
-                if improved:
-                    best_mean = mean_drops
-                    no_gain = 0
-                    save_network(
-                        online,
-                        run_dir / BEST_FILE,
-                        {"round": r, "evalMean": mean_drops, "td": asdict(td_cfg)},
-                    )
-                else:
-                    no_gain += 1
-                live_view.record_evaluation(r, summarise(recs, len(eval_seeds)), improved, no_gain)
-                log.info(
-                    SOURCE,
-                    describe(f"round {r} (1-ply)", recs)
-                    + ("; NEW BEST saved" if improved else f"; no gain {no_gain}/{args.patience}"),
+            if r % args.eval_every != 0:
+                continue
+            # The test plays the actor (the learner's weights as of this round) while the learner
+            # keeps updating, and saves exactly the weights it tested.
+            recs = _evaluate(pool, actor, device, search_cfg, eval_seeds, args.max_drops)
+            mean_drops = float(np.mean([rec.drops for rec in recs]))
+            improved = mean_drops > best_mean + args.min_gain
+            if improved:
+                best_mean = mean_drops
+                no_gain = 0
+                save_network(
+                    actor,
+                    run_dir / BEST_FILE,
+                    {"round": r, "evalMean": mean_drops, "td": asdict(td_cfg)},
                 )
-                seeds = list(range(next_seed, next_seed + pool.size))
-                next_seed += pool.size
-                observations = pool.reset(
-                    list(range(pool.size)),
-                    seeds,
-                    sampler.sample(pool.size),
-                    lambda: sampler.sample(1)[0],
-                )
-                if no_gain >= args.patience:
-                    stop_reason = f"plateau ({no_gain} evals without gain)"
-                    break
+            else:
+                no_gain += 1
+            live_view.record_evaluation(r, summarise(recs, len(eval_seeds)), improved, no_gain)
+            log.info(
+                SOURCE,
+                describe(f"round {r} (1-ply)", recs)
+                + ("; NEW BEST saved" if improved else f"; no gain {no_gain}/{args.patience}"),
+            )
+            seeds = list(range(next_seed, next_seed + pool.size))
+            next_seed += pool.size
+            observations = pool.reset(
+                list(range(pool.size)),
+                seeds,
+                sampler.sample(pool.size),
+                lambda: sampler.sample(1)[0],
+            )
+            if no_gain >= args.patience:
+                stop_reason = f"plateau ({no_gain} evals without gain)"
+                break
+
+        if pending is not None:
+            pending.result()
 
     live_view.record_stop(stop_reason, last_round)
     log.info(

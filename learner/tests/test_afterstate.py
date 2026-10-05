@@ -6,16 +6,11 @@ import numpy as np
 import pytest
 import torch
 
-from suika_learner.afterstate import (
-    TdConfig,
-    TransitionBuffer,
-    expectile_loss,
-    extract_grandmaster_transitions,
-    td_update_steps,
-)
+from suika_learner.afterstate import TdConfig, expectile_loss, td_update_steps
 from suika_learner.expert_data import ExpertData, ObservationLayout
 from suika_learner.model import PolicyValueNet
 from suika_learner.rollout import RewardConfig
+from suika_learner.transitions import TransitionBuffer, extract_grandmaster_transitions
 
 LAYOUT = ObservationLayout(
     observation_size=199, max_fruits=64, fruit_fields=3, bag_types=5, columns=8
