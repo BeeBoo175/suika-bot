@@ -36,8 +36,10 @@ export interface OnnxInferenceSession {
 }
 
 export interface OnnxAdvisorOptions {
-  /** Number of top policy columns to verify with in-browser Rapier 1-ply lookahead (0 = pure 0-ply). */
+  /** Number of top policy columns to verify with in-browser Rapier ply-1 lookahead (0 = pure 0-ply). */
   readonly searchTopK?: number;
+  /** Number of top policy columns to expand at ply-2 for the known next fruit (0 = 1-ply only). */
+  readonly searchPly2K?: number;
   readonly columns?: number;
   /** Optional URL to auto-fetch a .onnx model file (used in dev mode). */
   readonly modelUrl?: string;
@@ -193,6 +195,33 @@ function stepUntilCalm(game: RealGame, handle: number, dropX: number): DropTraje
   };
 }
 
+function stepUntilCalmSilent(game: RealGame): void {
+  let quiet = 0;
+  for (let steps = 0; steps < CALM_MAX_STEPS && quiet < CALM_QUIET_STEPS && !game.isDead; steps += 1) {
+    game.step();
+    quiet = game.isCalm(CALM_LINEAR_LIMIT, CALM_ANGULAR_LIMIT) ? quiet + 1 : 0;
+  }
+}
+
+function stepReward(scoreGain: number, fruitCount: number): number {
+  const clutter = Math.max(fruitCount - CLUTTER_THRESHOLD, 0) * CLUTTER_PENALTY;
+  return (1.0 + SCORE_WEIGHT * scoreGain - clutter) * REWARD_SCALE;
+}
+
+/** Most likely remaining fruit type (1-based), matching numpy `rem.argmax() + 1` in search.py. */
+function modeFruit(bag: readonly number[]): number {
+  let bestIndex = 0;
+  let bestCount = bag[0] ?? 0;
+  for (let i = 1; i < BAG_TYPES; i += 1) {
+    const count = bag[i] ?? 0;
+    if (count > bestCount) {
+      bestCount = count;
+      bestIndex = i;
+    }
+  }
+  return bestIndex + 1;
+}
+
 interface OrtGlobal {
   readonly env: { wasm: { wasmPaths: string; numThreads: number } };
   readonly Tensor: new (type: string, data: Float32Array, dims: readonly number[]) => unknown;
@@ -261,12 +290,167 @@ export interface BrowserChoice {
   readonly value: number;
   readonly branches: number;
   readonly best: readonly DropCandidateSummary[];
+  readonly candidates?: readonly { readonly col: number; readonly q: number }[];
   readonly trajectory?: DropTrajectory;
+}
+
+interface Ply1Sim {
+  readonly col: number;
+  readonly dead: boolean;
+  readonly scoreGain: number;
+  readonly fruitCount: number;
+  readonly afterFruits: readonly { readonly type: number; readonly x: number; readonly y: number }[];
+  readonly trajectory: DropTrajectory;
+}
+
+interface RankedCandidate {
+  readonly col: number;
+  readonly x: number;
+  readonly score: number;
+  readonly value: number;
+  readonly gain: number;
+  readonly trajectory: DropTrajectory;
+}
+
+async function scoreTwoPlyCandidates(
+  session: OnnxInferenceSession,
+  sims: readonly Ply1Sim[],
+  aliveIndices: readonly number[],
+  next: FruitType,
+  columns: number,
+  searchPly2K: number,
+  bag: readonly number[],
+  dropXs: readonly number[],
+  logProbs: Float32Array,
+): Promise<{ readonly ranked: RankedCandidate[]; readonly branches: number }> {
+  const ply1Obs = new Float32Array(aliveIndices.length * OBSERVATION_SIZE);
+  for (let idx = 0; idx < aliveIndices.length; idx += 1) {
+    const sim = sims[aliveIndices[idx]!]!;
+    const row = encodeObservation(sim.afterFruits, next, FruitType.Cherry, bag);
+    ply1Obs.set(row, idx * OBSERVATION_SIZE);
+  }
+  const { logits: ply1Logits } = await session.run(ply1Obs, aliveIndices.length);
+  const dropXs2 = sampleDropColumns(next, columns);
+
+  interface Ply2Leaf {
+    readonly simIndex: number;
+    readonly dead: boolean;
+    readonly scoreGain: number;
+    readonly fruitCount: number;
+    readonly afterFruits: readonly { readonly type: number; readonly x: number; readonly y: number }[];
+  }
+
+  const leavesBySim = new Map<number, Ply2Leaf[]>();
+  const aliveLeaves: Ply2Leaf[] = [];
+  let ply2SimCount = 0;
+
+  for (let idx = 0; idx < aliveIndices.length; idx += 1) {
+    const simIndex = aliveIndices[idx]!;
+    const sim = sims[simIndex]!;
+    const slice = ply1Logits.subarray(idx * columns, (idx + 1) * columns);
+    const cols2 = topKIndices(slice, searchPly2K);
+    const after1Rest = atRest(sim.afterFruits);
+    const leaves: Ply2Leaf[] = [];
+    for (const col2 of cols2) {
+      const sim2 = new RealGame(after1Rest);
+      try {
+        sim2.drop(next, dropXs2[col2]!);
+        stepUntilCalmSilent(sim2);
+        const afterFruits = sim2.snapshot();
+        const leaf: Ply2Leaf = {
+          simIndex,
+          dead: sim2.isDead,
+          scoreGain: sim2.score,
+          fruitCount: afterFruits.length,
+          afterFruits,
+        };
+        leaves.push(leaf);
+        ply2SimCount += 1;
+        if (!leaf.dead) {
+          aliveLeaves.push(leaf);
+        }
+      } finally {
+        sim2.dispose();
+      }
+    }
+    leavesBySim.set(simIndex, leaves);
+  }
+
+  const draws = nextFruitDraws(bag);
+  const expectedByLeaf = new Map<Ply2Leaf, number>();
+  if (aliveLeaves.length > 0) {
+    const batchCount = aliveLeaves.length * draws.length;
+    const batchObs = new Float32Array(batchCount * OBSERVATION_SIZE);
+    for (let leafIdx = 0; leafIdx < aliveLeaves.length; leafIdx += 1) {
+      const leaf = aliveLeaves[leafIdx]!;
+      draws.forEach((draw, drawIdx) => {
+        const nextMode = modeFruit(draw.bagAfter);
+        const row = encodeObservation(leaf.afterFruits, draw.fruit, nextMode, draw.bagAfter);
+        batchObs.set(row, (leafIdx * draws.length + drawIdx) * OBSERVATION_SIZE);
+      });
+    }
+    const { values } = await session.run(batchObs, batchCount);
+    for (let leafIdx = 0; leafIdx < aliveLeaves.length; leafIdx += 1) {
+      let expectedVal = 0;
+      draws.forEach((draw, drawIdx) => {
+        expectedVal += draw.weight * values[leafIdx * draws.length + drawIdx]!;
+      });
+      expectedByLeaf.set(aliveLeaves[leafIdx]!, expectedVal);
+    }
+  }
+
+  const ranked: RankedCandidate[] = [];
+  for (let simIndex = 0; simIndex < sims.length; simIndex += 1) {
+    const sim = sims[simIndex]!;
+    const priorTerm = PRIOR_WEIGHT * logProbs[sim.col]!;
+    if (sim.dead) {
+      ranked.push({
+        col: sim.col,
+        x: dropXs[sim.col]!,
+        score: DEAD_SCORE + priorTerm,
+        value: DEAD_SCORE,
+        gain: sim.scoreGain,
+        trajectory: sim.trajectory,
+      });
+      continue;
+    }
+    const r1 = stepReward(sim.scoreGain, sim.fruitCount);
+    const leaves = leavesBySim.get(simIndex) ?? [];
+    let bestQ = -Infinity;
+    let bestVal = DEAD_SCORE;
+    for (const leaf of leaves) {
+      if (leaf.dead) {
+        const deadQ = DEAD_SCORE + priorTerm;
+        if (deadQ > bestQ) {
+          bestQ = deadQ;
+          bestVal = DEAD_SCORE;
+        }
+        continue;
+      }
+      const r2 = stepReward(leaf.scoreGain, leaf.fruitCount);
+      const expectedVal = expectedByLeaf.get(leaf) ?? 0;
+      const q2 = r1 + DISCOUNT * (r2 + DISCOUNT * expectedVal) + priorTerm;
+      if (q2 > bestQ) {
+        bestQ = q2;
+        bestVal = expectedVal;
+      }
+    }
+    ranked.push({
+      col: sim.col,
+      x: dropXs[sim.col]!,
+      score: bestQ,
+      value: bestVal,
+      gain: sim.scoreGain,
+      trajectory: sim.trajectory,
+    });
+  }
+  ranked.sort((a, b) => b.score - a.score);
+  return { ranked, branches: sims.length + ply2SimCount };
 }
 
 /**
  * Picks the best column for `observation` using the loaded ONNX session and optional in-browser
- * 1-ply Rapier physics lookahead over the top-K policy columns.
+ * 1-ply or 2-ply Rapier physics lookahead over the top-K policy columns.
  */
 export async function chooseColumnInBrowser(
   session: OnnxInferenceSession,
@@ -274,6 +458,7 @@ export async function chooseColumnInBrowser(
   columns: number,
   searchTopK: number,
   bag: readonly number[],
+  searchPly2K = 0,
 ): Promise<BrowserChoice> {
   const held = observation.held;
   const next = observation.next ?? FruitType.Cherry;
@@ -295,16 +480,7 @@ export async function chooseColumnInBrowser(
   const dropXs = sampleDropColumns(held, columns);
   const baseRest = atRest(observation.fruits);
 
-  interface CandidateSim {
-    readonly col: number;
-    readonly dead: boolean;
-    readonly scoreGain: number;
-    readonly fruitCount: number;
-    readonly afterFruits: readonly { readonly type: number; readonly x: number; readonly y: number }[];
-    readonly trajectory: DropTrajectory;
-  }
-
-  const sims: CandidateSim[] = [];
+  const sims: Ply1Sim[] = [];
   for (const col of candidates) {
     const sim = new RealGame(baseRest);
     try {
@@ -338,7 +514,32 @@ export async function chooseColumnInBrowser(
       value: DEAD_SCORE,
       branches: sims.length,
       best: [],
+      candidates: sims.map((sim) => ({ col: sim.col, q: DEAD_SCORE + PRIOR_WEIGHT * logProbs[sim.col]! })),
       ...(sims[0] ? { trajectory: sims[0].trajectory } : {}),
+    };
+  }
+
+  if (searchPly2K > 0) {
+    const { ranked, branches } = await scoreTwoPlyCandidates(
+      session,
+      sims,
+      aliveIndices,
+      next,
+      columns,
+      searchPly2K,
+      bag,
+      dropXs,
+      logProbs,
+    );
+    const winner = ranked[0]!;
+    return {
+      col: winner.col,
+      predictedGain: winner.gain,
+      value: winner.value,
+      branches,
+      best: ranked.slice(0, 3).map(({ x, score, gain }) => ({ x, score, gain })),
+      candidates: ranked.map(({ col, score }) => ({ col, q: score })),
+      trajectory: winner.trajectory,
     };
   }
 
@@ -355,23 +556,15 @@ export async function chooseColumnInBrowser(
   }
   const { values } = await session.run(batchObs, batchCount);
 
-  const ranked: {
-    readonly col: number;
-    readonly x: number;
-    readonly score: number;
-    readonly value: number;
-    readonly gain: number;
-    readonly trajectory: DropTrajectory;
-  }[] = [];
+  const ranked: RankedCandidate[] = [];
   for (let idx = 0; idx < aliveIndices.length; idx += 1) {
     const sim = sims[aliveIndices[idx]!]!;
     let expectedVal = 0;
     draws.forEach((draw, drawIndex) => {
       expectedVal += draw.weight * values[idx * draws.length + drawIndex]!;
     });
-    const clutter = Math.max(sim.fruitCount - CLUTTER_THRESHOLD, 0) * CLUTTER_PENALTY;
-    const stepReward = (1.0 + SCORE_WEIGHT * sim.scoreGain - clutter) * REWARD_SCALE;
-    const total = stepReward + DISCOUNT * expectedVal + PRIOR_WEIGHT * logProbs[sim.col]!;
+    const r1 = stepReward(sim.scoreGain, sim.fruitCount);
+    const total = r1 + DISCOUNT * expectedVal + PRIOR_WEIGHT * logProbs[sim.col]!;
     ranked.push({
       col: sim.col,
       x: dropXs[sim.col]!,
@@ -390,6 +583,7 @@ export async function chooseColumnInBrowser(
     value: winner.value,
     branches: sims.length,
     best: ranked.slice(0, 3).map(({ x, score, gain }) => ({ x, score, gain })),
+    candidates: ranked.map(({ col, score }) => ({ col, q: score })),
     trajectory: winner.trajectory,
   };
 }
@@ -401,6 +595,7 @@ export async function chooseColumnInBrowser(
 export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDropAdvisor {
   const columns = options.columns ?? DEFAULT_COLUMNS;
   const searchTopK = options.searchTopK ?? 8;
+  const searchPly2K = options.searchPly2K ?? 4;
   const wasmPaths = options.wasmPaths ?? DEFAULT_ORT_CDN;
   const buildSession = options.createSession ?? ((bytes: Uint8Array) => createOrtSession(bytes, wasmPaths));
 
@@ -446,7 +641,7 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
     inFlight = true;
     requestedKey = key;
     const startedAt = window.performance.now();
-    void chooseColumnInBrowser(active, observation, columns, searchTopK, bagTracker.remaining())
+    void chooseColumnInBrowser(active, observation, columns, searchTopK, bagTracker.remaining(), searchPly2K)
       .then((choice) => {
         if (disposed || key !== requestedKey) {
           return;
