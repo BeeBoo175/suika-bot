@@ -145,7 +145,8 @@ describe("overlay loop", () => {
       stableTicks: 5,
       hasAdvice: false,
       calm: true,
-      fastestSpeed: 0,
+      fruitCount: 1,
+      restless: null,
     };
     const { loop, clock, logged } = fakeOverlay({
       advisor: { advise: () => null, status: () => status },

@@ -1,9 +1,16 @@
 import { FruitType, sampleDropColumns, SPAWN_Y } from "@suika/core";
 import { atRest, RealGame } from "@suika/engine";
-import type { GameObservation } from "@suika/extractor";
+import type { GameObservation, ObservedFruit } from "@suika/extractor";
 import { BAG_TYPES, BagTracker } from "./bag-tracker";
 import type { BoardFruit } from "./board-compare";
-import type { DropAdvice, DropAdvisor, DropCandidateSummary, DropTrajectory, WorldPoint } from "./drop-advisor";
+import type {
+  DropAdvice,
+  DropAdvisor,
+  DropCandidateSummary,
+  DropTrajectory,
+  RestlessFruit,
+  WorldPoint,
+} from "./drop-advisor";
 import { EvaluationGuard } from "./evaluation-guard";
 
 export const MAX_FRUITS = 64;
@@ -108,26 +115,42 @@ export function nextFruitDraws(bag: readonly number[]): NextFruitDraw[] {
   return draws;
 }
 
-/** True only when no fruit is freshly released or still falling/rolling across the board. */
-export function isBoardCalm(observation: Pick<GameObservation, "fruits">): boolean {
-  for (const fruit of observation.fruits) {
-    if (fruit.y <= SPAWN_Y + SPAWN_RELEASE_BAND) {
-      return false;
-    }
-    const speed = Math.hypot(fruit.motion.vx, fruit.motion.vy);
-    if (speed >= LIVE_CALM_LINEAR_LIMIT || Math.abs(fruit.motion.angularVelocity) >= LIVE_CALM_ANGULAR_LIMIT) {
-      return false;
-    }
+function restlessReason(fruit: ObservedFruit): RestlessFruit["reason"] | null {
+  if (fruit.y <= SPAWN_Y + SPAWN_RELEASE_BAND) {
+    return "spawn-band";
   }
-  return true;
+  if (Math.hypot(fruit.motion.vx, fruit.motion.vy) >= LIVE_CALM_LINEAR_LIMIT) {
+    return "speed";
+  }
+  return Math.abs(fruit.motion.angularVelocity) >= LIVE_CALM_ANGULAR_LIMIT ? "spin" : null;
 }
 
-function fastestSpeed(observation: Pick<GameObservation, "fruits">): number {
-  let fastest = 0;
+function roundForLog(value: number): number {
+  return Math.round(value * 10_000) / 10_000;
+}
+
+/** The first fruit that is freshly released or still falling or rolling, or null on a calm board. */
+export function findRestlessFruit(observation: Pick<GameObservation, "fruits">): RestlessFruit | null {
   for (const fruit of observation.fruits) {
-    fastest = Math.max(fastest, Math.hypot(fruit.motion.vx, fruit.motion.vy));
+    const reason = restlessReason(fruit);
+    if (reason) {
+      return {
+        reason,
+        type: fruit.type,
+        x: roundForLog(fruit.x),
+        y: roundForLog(fruit.y),
+        vx: roundForLog(fruit.motion.vx),
+        vy: roundForLog(fruit.motion.vy),
+        angularVelocity: roundForLog(fruit.motion.angularVelocity),
+      };
+    }
   }
-  return Math.round(fastest * 10_000) / 10_000;
+  return null;
+}
+
+/** True only when no fruit is freshly released or still falling/rolling across the board. */
+export function isBoardCalm(observation: Pick<GameObservation, "fruits">): boolean {
+  return findRestlessFruit(observation) === null;
 }
 
 function boardFingerprint(observation: GameObservation): string {
@@ -624,8 +647,8 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
   let stableTicks = 0;
   let requestedKey = "";
   let latestAdvice: DropAdvice | null = null;
-  let lastCalm = true;
-  let lastFastestSpeed = 0;
+  let lastRestless: RestlessFruit | null = null;
+  let lastFruitCount = 0;
   const bagTracker = new BagTracker();
   const now = options.now ?? (() => performance.now());
   const guard = new EvaluationGuard(now);
@@ -708,9 +731,9 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
       if (guard.abandonIfHung()) {
         requestedKey = "";
       }
-      lastCalm = isBoardCalm(observation);
-      lastFastestSpeed = fastestSpeed(observation);
-      if (!lastCalm) {
+      lastRestless = findRestlessFruit(observation);
+      lastFruitCount = observation.fruits.length;
+      if (lastRestless) {
         lastSeenKey = "";
         stableTicks = 0;
         requestedKey = "";
@@ -738,8 +761,9 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
       evaluatingMs: Math.round(guard.runningMs),
       stableTicks,
       hasAdvice: latestAdvice !== null,
-      calm: lastCalm,
-      fastestSpeed: lastFastestSpeed,
+      calm: lastRestless === null,
+      fruitCount: lastFruitCount,
+      restless: lastRestless,
     }),
     dispose(): void {
       disposed = true;

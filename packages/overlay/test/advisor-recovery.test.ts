@@ -86,7 +86,8 @@ describe("advisor recovery", () => {
       evaluating: true,
       hasAdvice: false,
       calm: true,
-      fastestSpeed: 0,
+      fruitCount: 1,
+      restless: null,
     });
   });
 });

@@ -47,6 +47,17 @@ export interface AdvisorEvent {
   readonly message: string;
 }
 
+/** The fruit that keeps a board from counting as calm, and why. */
+export interface RestlessFruit {
+  readonly reason: "spawn-band" | "speed" | "spin";
+  readonly type: number;
+  readonly x: number;
+  readonly y: number;
+  readonly vx: number;
+  readonly vy: number;
+  readonly angularVelocity: number;
+}
+
 /** What the advisor is doing right now, attached to stall reports. */
 export interface AdvisorStatus {
   readonly modelLoaded: boolean;
@@ -54,9 +65,10 @@ export interface AdvisorStatus {
   readonly evaluatingMs: number;
   readonly stableTicks: number;
   readonly hasAdvice: boolean;
-  /** Whether the last observed board counted as calm, and its fastest fruit's speed. */
+  /** Whether the last observed board counted as calm, how many fruit it held, and what kept it unsettled. */
   readonly calm: boolean;
-  readonly fastestSpeed: number;
+  readonly fruitCount: number;
+  readonly restless: RestlessFruit | null;
 }
 
 /**

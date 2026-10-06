@@ -6,6 +6,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import {
   chooseColumnInBrowser,
   encodeObservation,
+  findRestlessFruit,
   isBoardCalm,
   nextFruitDraws,
   OBSERVATION_SIZE,
@@ -114,6 +115,25 @@ describe("in-browser ONNX advisor", () => {
       fruits: [{ type: FruitType.Cherry, x: 0.12, y: SPAWN_Y, motion: { vx: 0, vy: 0, angle: 0, angularVelocity: 0 } }],
     };
     expect(isBoardCalm(spawned)).toBe(false);
+  });
+
+  it("names the fruit that keeps a board from being calm, and why", () => {
+    const moving = {
+      fruits: [
+        { type: FruitType.Grape, x: 0.1, y: 0.38, motion: { vx: 0, vy: 0, angle: 0, angularVelocity: 0 } },
+        { type: FruitType.Orange, x: 0.2, y: 0.3, motion: { vx: 0.05, vy: 0.03, angle: 0, angularVelocity: 0 } },
+      ],
+    };
+    expect(findRestlessFruit(moving)).toEqual({
+      reason: "speed",
+      type: FruitType.Orange,
+      x: 0.2,
+      y: 0.3,
+      vx: 0.05,
+      vy: 0.03,
+      angularVelocity: 0,
+    });
+    expect(findRestlessFruit(observation())).toBeNull();
   });
 
   it("matches Python two-drop Q values within 1e-3 on three fixed boards", async () => {
