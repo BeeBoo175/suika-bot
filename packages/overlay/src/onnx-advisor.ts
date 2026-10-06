@@ -3,6 +3,7 @@ import { atRest, RealGame } from "@suika/engine";
 import type { GameObservation, ObservedFruit } from "@suika/extractor";
 import { BAG_TYPES, BagTracker } from "./bag-tracker";
 import type { BoardFruit } from "./board-compare";
+import { PinnedBoardTracker } from "./board-pinning";
 import type {
   DropAdvice,
   DropAdvisor,
@@ -115,9 +116,12 @@ export function nextFruitDraws(bag: readonly number[]): NextFruitDraw[] {
   return draws;
 }
 
-function restlessReason(fruit: ObservedFruit): RestlessFruit["reason"] | null {
+function restlessReason(fruit: ObservedFruit, ignoreMotion: boolean): RestlessFruit["reason"] | null {
   if (fruit.y <= SPAWN_Y + SPAWN_RELEASE_BAND) {
     return "spawn-band";
+  }
+  if (ignoreMotion) {
+    return null;
   }
   if (Math.hypot(fruit.motion.vx, fruit.motion.vy) >= LIVE_CALM_LINEAR_LIMIT) {
     return "speed";
@@ -129,10 +133,17 @@ function roundForLog(value: number): number {
   return Math.round(value * 10_000) / 10_000;
 }
 
-/** The first fruit that is freshly released or still falling or rolling, or null on a calm board. */
-export function findRestlessFruit(observation: Pick<GameObservation, "fruits">): RestlessFruit | null {
+/**
+ * The first fruit that is freshly released or still falling or rolling, or null on a calm board.
+ * `ignoreMotion` skips the speed checks for a board known to be pinned in place; a fruit at the
+ * spawn point still counts, since it has only just been released.
+ */
+export function findRestlessFruit(
+  observation: Pick<GameObservation, "fruits">,
+  ignoreMotion = false,
+): RestlessFruit | null {
   for (const fruit of observation.fruits) {
-    const reason = restlessReason(fruit);
+    const reason = restlessReason(fruit, ignoreMotion);
     if (reason) {
       return {
         reason,
@@ -649,6 +660,8 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
   let latestAdvice: DropAdvice | null = null;
   let lastRestless: RestlessFruit | null = null;
   let lastFruitCount = 0;
+  let lastPinned = false;
+  const pinnedBoard = new PinnedBoardTracker();
   const bagTracker = new BagTracker();
   const now = options.now ?? (() => performance.now());
   const guard = new EvaluationGuard(now);
@@ -731,7 +744,8 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
       if (guard.abandonIfHung()) {
         requestedKey = "";
       }
-      lastRestless = findRestlessFruit(observation);
+      lastPinned = pinnedBoard.update(observation.fruits);
+      lastRestless = findRestlessFruit(observation, lastPinned);
       lastFruitCount = observation.fruits.length;
       if (lastRestless) {
         lastSeenKey = "";
@@ -763,6 +777,7 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
       hasAdvice: latestAdvice !== null,
       calm: lastRestless === null,
       fruitCount: lastFruitCount,
+      pinned: lastPinned,
       restless: lastRestless,
     }),
     dispose(): void {

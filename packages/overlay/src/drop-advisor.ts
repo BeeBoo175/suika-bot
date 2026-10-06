@@ -68,6 +68,8 @@ export interface AdvisorStatus {
   /** Whether the last observed board counted as calm, how many fruit it held, and what kept it unsettled. */
   readonly calm: boolean;
   readonly fruitCount: number;
+  /** True when the board has not moved for several ticks, so its small speeds are ignored. */
+  readonly pinned: boolean;
   readonly restless: RestlessFruit | null;
 }
 

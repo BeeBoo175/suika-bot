@@ -1,4 +1,5 @@
 import RAPIER from "@dimforge/rapier2d-compat";
+import { floorRestingY, FruitType } from "@suika/core";
 import { useRapier } from "@suika/engine";
 import { beforeAll, describe, expect, it } from "vitest";
 import { EVALUATION_TIMEOUT_MS, RETRY_AFTER_FAILURE_MS } from "../src/evaluation-guard";
@@ -74,6 +75,38 @@ describe("advisor recovery", () => {
     advisor.advise(observation());
     await settle();
     expect(calls.run).toBe(2);
+  });
+
+  it("advises a board whose wedged fruit twitches in place, but not one that is really moving", async () => {
+    const twitching = observation([
+      { type: FruitType.Grape, x: 0.12, y: floorRestingY(FruitType.Grape) },
+      { type: FruitType.Persimmon, x: 0.259, y: 0.23 },
+    ]);
+    const wedged = {
+      ...twitching,
+      fruits: twitching.fruits.map((fruit, index) =>
+        index === 1 ? { ...fruit, motion: { ...fruit.motion, vy: 0.062, angularVelocity: 1.9 } } : fruit,
+      ),
+    };
+
+    const stuck = advisorWithBrokenModel("hang");
+    await stuck.advisor.loadModelBytes(new Uint8Array([1]));
+    for (let tick = 0; tick < 12; tick += 1) {
+      stuck.advisor.advise(wedged);
+    }
+    await settle();
+    expect(stuck.calls.run).toBe(1);
+    expect(stuck.advisor.status?.()).toMatchObject({ pinned: true, calm: true, restless: null });
+
+    const creeping = advisorWithBrokenModel("hang");
+    await creeping.advisor.loadModelBytes(new Uint8Array([1]));
+    for (let tick = 0; tick < 12; tick += 1) {
+      const slid = wedged.fruits.map((fruit, index) => (index === 1 ? { ...fruit, y: fruit.y + tick * 0.004 } : fruit));
+      creeping.advisor.advise({ ...wedged, fruits: slid });
+    }
+    await settle();
+    expect(creeping.calls.run).toBe(0);
+    expect(creeping.advisor.status?.()).toMatchObject({ pinned: false, calm: false });
   });
 
   it("describes what it is doing for a stall report", async () => {

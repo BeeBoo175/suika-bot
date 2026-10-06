@@ -146,6 +146,7 @@ describe("overlay loop", () => {
       hasAdvice: false,
       calm: true,
       fruitCount: 1,
+      pinned: false,
       restless: null,
     };
     const { loop, clock, logged } = fakeOverlay({
