@@ -88,6 +88,7 @@ describe("drop logger", () => {
       expect(entry?.landing?.matched).toBe(2);
       expect(entry?.landing?.maxError).toBeCloseTo(0.001, 6);
       expect(entry?.landing?.divergent).toBe(false);
+      expect(entry?.landing?.before).toBeUndefined();
       expect(entry?.landing?.predicted).toBeUndefined();
       expect(entry?.landing?.actual).toBeUndefined();
     });
@@ -101,6 +102,7 @@ describe("drop logger", () => {
       const entry = logger.observeAdvice(settled, { x: 0.1, signature: "sig-2" }, 2_500);
 
       expect(entry?.landing?.divergent).toBe(true);
+      expect(entry?.landing?.before).toEqual([{ type: FruitType.Grape, x: 0.12, y: 0.38 }]);
       expect(entry?.landing?.predictedCount).toBe(2);
       expect(entry?.landing?.actualCount).toBe(1);
       expect(entry?.landing?.predicted).toEqual(predictedBoard);

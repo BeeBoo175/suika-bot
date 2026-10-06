@@ -18,7 +18,11 @@ export interface DropTiming {
 
 /** How the live board ended up against the advisor's simulated one for an autoplayed drop. */
 export interface LandingReport extends BoardComparison {
-  /** Both boards in full, only when they diverge, so ordinary lines stay small. */
+  /**
+   * The board before the drop and both boards after it, in full, only when they diverge, so
+   * ordinary lines stay small. The first is what a replay in the simulator starts from.
+   */
+  readonly before?: readonly BoardFruit[];
   readonly predicted?: readonly BoardFruit[];
   readonly actual?: readonly BoardFruit[];
 }
@@ -55,6 +59,8 @@ interface PendingTurn {
   advice: DropAdvice;
   readonly scoreBefore: number;
   readonly pile: PileSummary;
+  /** The settled board the advice was computed for. */
+  readonly board: readonly BoardFruit[];
   auto: boolean;
   droppedX?: number;
   droppedAt?: number;
@@ -69,7 +75,11 @@ function roundBoard(fruits: readonly BoardFruit[]): BoardFruit[] {
   return fruits.map(({ type, x, y }) => ({ type, x: roundTo(x), y: roundTo(y) }));
 }
 
-function describeLanding(predicted: readonly BoardFruit[], actual: readonly BoardFruit[]): LandingReport {
+function describeLanding(
+  before: readonly BoardFruit[],
+  predicted: readonly BoardFruit[],
+  actual: readonly BoardFruit[],
+): LandingReport {
   const comparison = compareBoards(predicted, actual);
   const rounded = {
     ...comparison,
@@ -79,7 +89,7 @@ function describeLanding(predicted: readonly BoardFruit[], actual: readonly Boar
   if (!comparison.divergent) {
     return rounded;
   }
-  return { ...rounded, predicted: roundBoard(predicted), actual: roundBoard(actual) };
+  return { ...rounded, before, predicted: roundBoard(predicted), actual: roundBoard(actual) };
 }
 
 function fruitName(type: FruitType | null): string {
@@ -148,6 +158,7 @@ export class DropLogger {
       advice,
       scoreBefore: score,
       pile: summarizePile(observation.fruits),
+      board: roundBoard(observation.fruits),
       auto: false,
     };
     return completed;
@@ -205,7 +216,7 @@ export class DropLogger {
     const hasTiming = Object.keys(timing).length > 0;
     // A manual drop leaves the advised column, so only autoplayed drops have a prediction to check.
     const predicted = turn.advice.afterFruits;
-    const landing = turn.auto && predicted && after ? describeLanding(predicted, after.fruits) : null;
+    const landing = turn.auto && predicted && after ? describeLanding(turn.board, predicted, after.fruits) : null;
     return {
       id,
       game: this.gameId,
