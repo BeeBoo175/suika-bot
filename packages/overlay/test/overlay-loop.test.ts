@@ -10,6 +10,8 @@ import {
   OverlayParts,
   PanelModel,
 } from "../src";
+import { Autoplayer } from "../src/autoplay";
+import { STALL_AFTER_MS } from "../src/stall-watch";
 import { observation } from "./fixtures";
 
 /** A running game on a fake page: the clock and the physics' last step are moved by the test. */
@@ -122,6 +124,53 @@ describe("overlay loop", () => {
     loop.step();
     loop.step();
     expect(panel.update).toHaveBeenCalledTimes(1);
+  });
+
+  it("forwards the advisor's diagnostics to the log", () => {
+    const drainEvents = vi
+      .fn<() => { event: string; message: string }[]>()
+      .mockReturnValueOnce([{ event: "advice-error", message: "session lost" }])
+      .mockReturnValue([]);
+    const { loop, logged } = fakeOverlay({ advisor: { advise: () => null, drainEvents } });
+    loop.step();
+    loop.step();
+    expect(logged.filter((line) => line.event === "advice-error")).toHaveLength(1);
+  });
+
+  it("logs one stall report with the advisor's state when autoplay makes no drop for a while", () => {
+    const status = {
+      modelLoaded: true,
+      evaluating: true,
+      evaluatingMs: 9000,
+      stableTicks: 5,
+      hasAdvice: false,
+      calm: true,
+      fastestSpeed: 0,
+    };
+    const { loop, clock, logged } = fakeOverlay({
+      advisor: { advise: () => null, status: () => status },
+      autoplayer: new Autoplayer({ enabled: true }),
+    });
+    loop.step();
+    clock.now += STALL_AFTER_MS;
+    clock.lastStepAt = clock.now - 10;
+    loop.step();
+    clock.now += 1_000;
+    clock.lastStepAt = clock.now - 10;
+    loop.step();
+
+    const stalls = logged.filter((line) => line.event === "autoplay-stall");
+    expect(stalls).toHaveLength(1);
+    expect(stalls[0]).toMatchObject({ sinceDropMs: STALL_AFTER_MS, pageVisible: true, advisor: status });
+  });
+
+  it("does not report a stall when autoplay is off", () => {
+    const { loop, clock, logged } = fakeOverlay({ autoplayer: new Autoplayer({ enabled: false }) });
+    loop.step();
+    clock.now += STALL_AFTER_MS * 2;
+    clock.lastStepAt = clock.now - 10;
+    loop.step();
+    expect(logged.filter((line) => line.event === "autoplay-stall")).toHaveLength(0);
   });
 
   it("emits per-drop records with predicted and actual score gain", () => {

@@ -51,6 +51,11 @@ export class Autoplayer {
     return this.enabled;
   }
 
+  /** When the last drop was sent; negative infinity before the first one. */
+  get lastDropTime(): number {
+    return this.lastDropAt;
+  }
+
   get autoRestart(): boolean {
     return this.restartsGames;
   }

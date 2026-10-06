@@ -4,6 +4,7 @@ import type { GameObservation } from "@suika/extractor";
 import { BAG_TYPES, BagTracker } from "./bag-tracker";
 import type { BoardFruit } from "./board-compare";
 import type { DropAdvice, DropAdvisor, DropCandidateSummary, DropTrajectory, WorldPoint } from "./drop-advisor";
+import { EvaluationGuard } from "./evaluation-guard";
 
 export const MAX_FRUITS = 64;
 export const FRUIT_FIELDS = 3;
@@ -17,7 +18,7 @@ const LIVE_CALM_ANGULAR_LIMIT = 4;
 const SPAWN_RELEASE_BAND = 0.005;
 const CALM_QUIET_STEPS = 30;
 const CALM_MAX_STEPS = 420;
-const STABLE_TICKS_REQUIRED = 3;
+export const STABLE_TICKS_REQUIRED = 3;
 const QUANTIZE_SCALE = 80;
 const DEAD_SCORE = -1e6;
 
@@ -48,6 +49,8 @@ export interface OnnxAdvisorOptions {
   readonly wasmPaths?: string;
   /** Injected session factory for unit tests. */
   readonly createSession?: (bytes: Uint8Array) => Promise<OnnxInferenceSession>;
+  /** Injected clock (milliseconds) for unit tests; defaults to `performance.now`. */
+  readonly now?: () => number;
 }
 
 export interface OnnxDropAdvisor extends DropAdvisor {
@@ -117,6 +120,14 @@ export function isBoardCalm(observation: Pick<GameObservation, "fruits">): boole
     }
   }
   return true;
+}
+
+function fastestSpeed(observation: Pick<GameObservation, "fruits">): number {
+  let fastest = 0;
+  for (const fruit of observation.fruits) {
+    fastest = Math.max(fastest, Math.hypot(fruit.motion.vx, fruit.motion.vy));
+  }
+  return Math.round(fastest * 10_000) / 10_000;
 }
 
 function boardFingerprint(observation: GameObservation): string {
@@ -612,9 +623,12 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
   let lastSeenKey = "";
   let stableTicks = 0;
   let requestedKey = "";
-  let inFlight = false;
   let latestAdvice: DropAdvice | null = null;
+  let lastCalm = true;
+  let lastFastestSpeed = 0;
   const bagTracker = new BagTracker();
+  const now = options.now ?? (() => performance.now());
+  const guard = new EvaluationGuard(now);
 
   async function loadModelBytes(bytes: Uint8Array): Promise<void> {
     const nextSession = await buildSession(bytes);
@@ -631,14 +645,20 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
   if (options.modelUrl) {
     void window
       .fetch(options.modelUrl)
-      .then((response) => (response.ok ? response.arrayBuffer() : null))
+      .then((response) => {
+        if (!response.ok) {
+          guard.report("model-load-error", `model request failed with HTTP ${response.status}`);
+          return null;
+        }
+        return response.arrayBuffer();
+      })
       .then((buffer) => {
         if (buffer && !disposed) {
           return loadModelBytes(new Uint8Array(buffer));
         }
         return undefined;
       })
-      .catch(() => undefined);
+      .catch((error: unknown) => guard.reportError("model-load-error", error));
   }
 
   function evaluateAsync(key: string, observation: GameObservation): void {
@@ -646,12 +666,12 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
     if (!active) {
       return;
     }
-    inFlight = true;
+    const ticket = guard.begin();
     requestedKey = key;
-    const startedAt = window.performance.now();
+    const startedAt = now();
     void chooseColumnInBrowser(active, observation, columns, searchTopK, bagTracker.remaining(), searchPly2K)
       .then((choice) => {
-        if (disposed || key !== requestedKey) {
+        if (disposed || !guard.isCurrent(ticket) || key !== requestedKey) {
           return;
         }
         const dropXs = sampleDropColumns(observation.held, columns);
@@ -660,17 +680,20 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
           signature: key,
           predictedGain: choice.predictedGain,
           value: choice.value,
-          thinkMs: Math.round((window.performance.now() - startedAt) * 10) / 10,
+          thinkMs: Math.round((now() - startedAt) * 10) / 10,
           branches: choice.branches,
           best: choice.best,
           ...(choice.trajectory ? { trajectory: choice.trajectory } : {}),
           ...(choice.afterFruits ? { afterFruits: choice.afterFruits } : {}),
         };
       })
-      .catch(() => undefined)
-      .finally(() => {
-        inFlight = false;
-      });
+      .catch((error: unknown) => {
+        // Forget the key so the same board is evaluated again once the pause after a failure ends.
+        if (guard.fail(ticket, error)) {
+          requestedKey = "";
+        }
+      })
+      .finally(() => guard.finish(ticket));
   }
 
   return {
@@ -682,7 +705,12 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
       if (!session) {
         return null;
       }
-      if (!isBoardCalm(observation)) {
+      if (guard.abandonIfHung()) {
+        requestedKey = "";
+      }
+      lastCalm = isBoardCalm(observation);
+      lastFastestSpeed = fastestSpeed(observation);
+      if (!lastCalm) {
         lastSeenKey = "";
         stableTicks = 0;
         requestedKey = "";
@@ -698,11 +726,21 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
         stableTicks = 1;
         latestAdvice = null;
       }
-      if (!inFlight && stableTicks >= STABLE_TICKS_REQUIRED && key !== requestedKey) {
+      if (guard.canStart() && stableTicks >= STABLE_TICKS_REQUIRED && key !== requestedKey) {
         evaluateAsync(key, observation);
       }
       return latestAdvice;
     },
+    drainEvents: () => guard.drainEvents(),
+    status: () => ({
+      modelLoaded: session !== null,
+      evaluating: guard.isRunning,
+      evaluatingMs: Math.round(guard.runningMs),
+      stableTicks,
+      hasAdvice: latestAdvice !== null,
+      calm: lastCalm,
+      fastestSpeed: lastFastestSpeed,
+    }),
     dispose(): void {
       disposed = true;
       latestAdvice = null;

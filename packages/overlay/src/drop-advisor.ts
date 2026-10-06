@@ -41,6 +41,24 @@ export interface DropAdvice {
   readonly afterFruits?: readonly BoardFruit[];
 }
 
+/** Something the advisor wants in the development log, such as a failed evaluation. */
+export interface AdvisorEvent {
+  readonly event: string;
+  readonly message: string;
+}
+
+/** What the advisor is doing right now, attached to stall reports. */
+export interface AdvisorStatus {
+  readonly modelLoaded: boolean;
+  readonly evaluating: boolean;
+  readonly evaluatingMs: number;
+  readonly stableTicks: number;
+  readonly hasAdvice: boolean;
+  /** Whether the last observed board counted as calm, and its fastest fruit's speed. */
+  readonly calm: boolean;
+  readonly fastestSpeed: number;
+}
+
 /**
  * The seam a playing model plugs into: the overlay asks it about every observed board and draws
  * its answer. The overlay also runs without one, and then only shows the live game.
@@ -48,6 +66,9 @@ export interface DropAdvice {
 export interface DropAdvisor {
   /** Advice for this board, or null while the advisor has none for it yet. */
   advise(observation: GameObservation): DropAdvice | null;
+  /** Diagnostics raised since the last call, for the overlay to log. */
+  drainEvents?(): readonly AdvisorEvent[];
+  status?(): AdvisorStatus;
   /** True once a model is loaded and ready; undefined for stateless advisors. */
   readonly modelLoaded?: boolean;
   dispose(): void;

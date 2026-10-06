@@ -9,6 +9,7 @@ import type { GameInput } from "./input";
 import { ControlPanel } from "./panel";
 import { buildPanelModel, OverlayPhase } from "./panel-model";
 import { drawGuide } from "./renderer";
+import { StallWatch } from "./stall-watch";
 
 /** Everything one overlay tick reads and drives; `startOverlay` builds them from the page. */
 export interface OverlayParts {
@@ -19,7 +20,7 @@ export interface OverlayParts {
   readonly now: () => number;
   readonly pageVisible: () => boolean;
   /** The model that advises drops; null when the overlay only shows the live game. */
-  readonly advisor: Pick<DropAdvisor, "advise" | "modelLoaded"> | null;
+  readonly advisor: Pick<DropAdvisor, "advise" | "modelLoaded" | "drainEvents" | "status"> | null;
   readonly session: GameSession;
   readonly autoplayer?: Autoplayer;
   readonly input?: GameInput;
@@ -40,8 +41,12 @@ export class OverlayLoop {
   private lastPanelKey = "";
   private lastTickError = "";
   private readonly dropLogger = new DropLogger();
+  private readonly stallWatch = new StallWatch();
+  private gameStartedAt: number;
 
-  constructor(private readonly parts: OverlayParts) {}
+  constructor(private readonly parts: OverlayParts) {
+    this.gameStartedAt = parts.now();
+  }
 
   /** The game in progress, as named by the session; empty before the first one starts. */
   get gameId(): string {
@@ -75,6 +80,7 @@ export class OverlayLoop {
     }
     if (session.change === "started") {
       this.game = session.gameId;
+      this.gameStartedAt = now;
       this.dropLogger.reset(this.game);
       parts.postLog({ game: this.game, event: "game-start" });
     }
@@ -87,6 +93,8 @@ export class OverlayLoop {
         parts.postLog(completed);
       }
     }
+    this.forwardAdvisorEvents();
+    this.reportStall(live !== null, advice, now);
     if (parts.autoplayer && parts.input) {
       const action = parts.autoplayer.decide({
         advice,
@@ -105,6 +113,38 @@ export class OverlayLoop {
     const phase: OverlayPhase = session.over ? "game-over" : this.phase(observation);
     this.updatePanel(phase, live, advice);
     this.updateGuide(live, advice);
+  }
+
+  private forwardAdvisorEvents(): void {
+    for (const event of this.parts.advisor?.drainEvents?.() ?? []) {
+      this.parts.postLog({ game: this.game, ...event });
+    }
+  }
+
+  /** Logs a diagnostic when autoplay has made no drop for a long time, with what the advisor was doing. */
+  private reportStall(live: boolean, advice: DropAdvice | null, now: number): void {
+    const { autoplayer, advisor } = this.parts;
+    if (!autoplayer) {
+      return;
+    }
+    const sinceDropMs = this.stallWatch.check({
+      autoplaying: autoplayer.isEnabled,
+      live,
+      now,
+      lastDropAt: autoplayer.lastDropTime,
+      gameStartedAt: this.gameStartedAt,
+    });
+    if (sinceDropMs === null) {
+      return;
+    }
+    this.parts.postLog({
+      game: this.game,
+      event: "autoplay-stall",
+      sinceDropMs: Math.round(sinceDropMs),
+      pageVisible: this.parts.pageVisible(),
+      hasAdvice: advice !== null,
+      advisor: advisor?.status?.() ?? null,
+    });
   }
 
   private phase(observation: GameObservation | null): OverlayPhase {
