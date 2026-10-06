@@ -146,7 +146,13 @@ export class RealGame {
     const rapierModule = engine();
     this.events = new rapierModule.EventQueue(true);
     if (isExactState(source)) {
-      this.world = rapierModule.World.restoreSnapshot(source.world);
+      // Rapier answers an unreadable snapshot with null instead of throwing.
+      const restored = rapierModule.World.restoreSnapshot(source.world) as RAPIER.World | null;
+      if (!restored) {
+        this.events.free();
+        throw new Error("The physics snapshot could not be restored");
+      }
+      this.world = restored;
       this.floorHandle = source.floorHandle;
       for (const [handle, type] of source.fruitTypes) {
         this.adoptFruit(handle, type);

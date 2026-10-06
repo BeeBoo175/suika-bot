@@ -31,6 +31,17 @@ function playDrops(game: RealGame, from: number, to: number): void {
 }
 
 describe("exact game state", () => {
+  it("refuses a snapshot that cannot be read instead of building a broken game", () => {
+    const unreadable = {
+      world: new Uint8Array([0]),
+      fruitTypes: [],
+      floorHandle: 0,
+      fallingHandle: null,
+      overflowTicks: 0,
+    };
+    expect(() => new RealGame(unreadable)).toThrow("could not be restored");
+  });
+
   it("continues bit for bit after a restore, through merges and bounces", () => {
     const original = new RealGame();
     playDrops(original, 0, CAPTURE_AFTER_DROPS);
