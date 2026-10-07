@@ -1,5 +1,5 @@
 import { FruitType, sampleDropColumns, SPAWN_Y } from "@suika/core";
-import { atRest, RealGame } from "@suika/engine";
+import type { FruitState, RealGame } from "@suika/engine";
 import type { GameObservation, ObservedFruit } from "@suika/extractor";
 import { BAG_TYPES, BagTracker } from "./bag-tracker";
 import type { BoardFruit } from "./board-compare";
@@ -13,6 +13,7 @@ import type {
   WorldPoint,
 } from "./drop-advisor";
 import { EvaluationGuard } from "./evaluation-guard";
+import { openSim, type SimSource, sourceAtRest, sourceFromGame, sourceFromObservation } from "./sim-source";
 
 export const MAX_FRUITS = 64;
 export const FRUIT_FIELDS = 3;
@@ -339,6 +340,8 @@ export interface BrowserChoice {
   readonly candidates?: readonly { readonly col: number; readonly q: number }[];
   readonly trajectory?: DropTrajectory;
   readonly afterFruits?: readonly BoardFruit[];
+  /** False when some simulation had to start from fruit at rest instead of an exact world copy. */
+  readonly usedExactState?: boolean;
 }
 
 interface Ply1Sim {
@@ -347,6 +350,8 @@ interface Ply1Sim {
   readonly scoreGain: number;
   readonly fruitCount: number;
   readonly afterFruits: readonly BoardFruit[];
+  /** The board after this drop, for the second drop's simulations to continue from. */
+  readonly source: SimSource;
   readonly trajectory: DropTrajectory;
 }
 
@@ -360,6 +365,22 @@ interface RankedCandidate {
   readonly afterFruits: readonly BoardFruit[];
 }
 
+/**
+ * Where the second drop's simulations start: the world as the first drop left it when the first
+ * drop itself ran from an exact copy, else the fruit at rest, as before exact copies were used.
+ */
+function secondDropSource(
+  searchPly2K: number,
+  firstDropExact: boolean,
+  game: RealGame,
+  afterFruits: readonly FruitState[],
+): SimSource {
+  if (searchPly2K <= 0) {
+    return sourceAtRest([]);
+  }
+  return firstDropExact ? sourceFromGame(game, afterFruits) : sourceAtRest(afterFruits);
+}
+
 async function scoreTwoPlyCandidates(
   session: OnnxInferenceSession,
   sims: readonly Ply1Sim[],
@@ -370,7 +391,7 @@ async function scoreTwoPlyCandidates(
   bag: readonly number[],
   dropXs: readonly number[],
   logProbs: Float32Array,
-): Promise<{ readonly ranked: RankedCandidate[]; readonly branches: number }> {
+): Promise<{ readonly ranked: RankedCandidate[]; readonly branches: number; readonly exact: boolean }> {
   const ply1Obs = new Float32Array(aliveIndices.length * OBSERVATION_SIZE);
   for (let idx = 0; idx < aliveIndices.length; idx += 1) {
     const sim = sims[aliveIndices[idx]!]!;
@@ -391,16 +412,17 @@ async function scoreTwoPlyCandidates(
   const leavesBySim = new Map<number, Ply2Leaf[]>();
   const aliveLeaves: Ply2Leaf[] = [];
   let ply2SimCount = 0;
+  let allExact = true;
 
   for (let idx = 0; idx < aliveIndices.length; idx += 1) {
     const simIndex = aliveIndices[idx]!;
     const sim = sims[simIndex]!;
     const slice = ply1Logits.subarray(idx * columns, (idx + 1) * columns);
     const cols2 = topKIndices(slice, searchPly2K);
-    const after1Rest = atRest(sim.afterFruits);
     const leaves: Ply2Leaf[] = [];
     for (const col2 of cols2) {
-      const sim2 = new RealGame(after1Rest);
+      const { game: sim2, exact } = openSim(sim.source);
+      allExact = allExact && exact;
       try {
         sim2.drop(next, dropXs2[col2]!);
         stepUntilCalmSilent(sim2);
@@ -495,7 +517,7 @@ async function scoreTwoPlyCandidates(
     });
   }
   ranked.sort((a, b) => b.score - a.score);
-  return { ranked, branches: sims.length + ply2SimCount };
+  return { ranked, branches: sims.length + ply2SimCount, exact: allExact };
 }
 
 /**
@@ -528,11 +550,13 @@ export async function chooseColumnInBrowser(
   const candidates = topKIndices(logits, searchTopK);
   const logProbs = logSoftmax(logits);
   const dropXs = sampleDropColumns(held, columns);
-  const baseRest = atRest(observation.fruits);
+  const base = sourceFromObservation(observation);
+  let usedExactState = base.exact !== null;
 
   const sims: Ply1Sim[] = [];
   for (const col of candidates) {
-    const sim = new RealGame(baseRest);
+    const { game: sim, exact } = openSim(base);
+    usedExactState = usedExactState && exact;
     try {
       const dropX = dropXs[col]!;
       const handle = sim.drop(held, dropX);
@@ -544,6 +568,7 @@ export async function chooseColumnInBrowser(
         scoreGain: sim.score,
         fruitCount: afterFruits.length,
         afterFruits,
+        source: secondDropSource(searchPly2K, exact, sim, afterFruits),
         trajectory,
       });
     } finally {
@@ -565,22 +590,17 @@ export async function chooseColumnInBrowser(
       branches: sims.length,
       best: [],
       candidates: sims.map((sim) => ({ col: sim.col, q: DEAD_SCORE + PRIOR_WEIGHT * logProbs[sim.col]! })),
+      usedExactState,
       ...(sims[0] ? { trajectory: sims[0].trajectory, afterFruits: sims[0].afterFruits } : {}),
     };
   }
 
   if (searchPly2K > 0) {
-    const { ranked, branches } = await scoreTwoPlyCandidates(
-      session,
-      sims,
-      aliveIndices,
-      next,
-      columns,
-      searchPly2K,
-      bag,
-      dropXs,
-      logProbs,
-    );
+    const {
+      ranked,
+      branches,
+      exact: secondDropExact,
+    } = await scoreTwoPlyCandidates(session, sims, aliveIndices, next, columns, searchPly2K, bag, dropXs, logProbs);
     const winner = ranked[0]!;
     return {
       col: winner.col,
@@ -591,6 +611,7 @@ export async function chooseColumnInBrowser(
       candidates: ranked.map(({ col, score }) => ({ col, q: score })),
       trajectory: winner.trajectory,
       afterFruits: winner.afterFruits,
+      usedExactState: usedExactState && secondDropExact,
     };
   }
 
@@ -638,6 +659,7 @@ export async function chooseColumnInBrowser(
     candidates: ranked.map(({ col, score }) => ({ col, q: score })),
     trajectory: winner.trajectory,
     afterFruits: winner.afterFruits,
+    usedExactState,
   };
 }
 
@@ -709,6 +731,9 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
       .then((choice) => {
         if (disposed || !guard.isCurrent(ticket) || key !== requestedKey) {
           return;
+        }
+        if (choice.usedExactState === false) {
+          guard.report("exact-state-unavailable", "searched from fruit at rest instead of an exact world copy");
         }
         const dropXs = sampleDropColumns(observation.held, columns);
         latestAdvice = {
