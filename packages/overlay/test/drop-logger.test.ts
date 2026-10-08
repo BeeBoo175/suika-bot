@@ -21,6 +21,12 @@ describe("drop logger", () => {
     );
     expect(first).toBeNull();
     logger.recordAutoDrop(0.12, 1_300);
+    logger.observeRelease(
+      observation([
+        { type: FruitType.Grape, x: 0.12, y: 0.38 },
+        { type: FruitType.Grape, x: 0.12, y: 0.1 },
+      ]),
+    );
 
     const turn2 = {
       ...observation([{ type: FruitType.Orange, x: 0.12, y: 0.37 }]),
@@ -97,6 +103,12 @@ describe("drop logger", () => {
       const logger = new DropLogger();
       turnWithPrediction(logger);
       logger.recordAutoDrop(0.2, 1_300);
+      logger.observeRelease(
+        observation([
+          { type: FruitType.Grape, x: 0.12, y: 0.38 },
+          { type: FruitType.Cherry, x: 0.2, y: 0.1 },
+        ]),
+      );
 
       const settled = observation([{ type: FruitType.Grape, x: 0.123456789, y: 0.38 }]);
       const entry = logger.observeAdvice(settled, { x: 0.1, signature: "sig-2" }, 2_500);
@@ -107,6 +119,42 @@ describe("drop logger", () => {
       expect(entry?.landing?.actualCount).toBe(1);
       expect(entry?.landing?.predicted).toEqual(predictedBoard);
       expect(entry?.landing?.actual).toEqual([{ type: FruitType.Grape, x: 0.12346, y: 0.38 }]);
+    });
+
+    it("keeps the turn open when a fresh advice arrives before the dropped fruit has appeared", () => {
+      const logger = new DropLogger();
+      turnWithPrediction(logger);
+      logger.recordAutoDrop(0.2, 1_300);
+
+      const unchanged = observation([{ type: FruitType.Grape, x: 0.12, y: 0.38 }]);
+      expect(logger.observeAdvice(unchanged, { x: 0.2, signature: "sig-early" }, 1_347)).toBeNull();
+
+      logger.observeRelease(
+        observation([
+          { type: FruitType.Grape, x: 0.12, y: 0.38 },
+          { type: FruitType.Cherry, x: 0.2, y: 0.1 },
+        ]),
+      );
+      const settled = observation(predictedBoard);
+      const entry = logger.observeAdvice(settled, { x: 0.1, signature: "sig-settled" }, 2_800);
+
+      expect(entry?.id).toBe(1);
+      expect(entry?.auto).toBe(true);
+      expect(entry?.releasedX).toBe(0.2);
+      expect(entry?.landing?.divergent).toBe(false);
+      expect(logger.finish(settled, 3_000)?.id).toBe(2);
+    });
+
+    it("closes the turn once a dropped fruit has not appeared for too long", () => {
+      const logger = new DropLogger();
+      turnWithPrediction(logger);
+      logger.recordAutoDrop(0.2, 1_300);
+
+      const unchanged = observation([{ type: FruitType.Grape, x: 0.12, y: 0.38 }]);
+      const entry = logger.observeAdvice(unchanged, { x: 0.2, signature: "sig-late" }, 4_400);
+
+      expect(entry?.id).toBe(1);
+      expect(entry?.releasedX).toBeUndefined();
     });
 
     it("skips the comparison for a manual drop, which leaves the advised column", () => {
@@ -146,6 +194,12 @@ describe("drop logger", () => {
     expect(logger.observeAdvice(obs, { x: 0.2, signature: "sig-a", predictedGain: 3 }, 1_000)).toBeNull();
     expect(logger.observeAdvice(obs, { x: 0.22, signature: "sig-b", predictedGain: 3 }, 1_200)).toBeNull();
     logger.recordAutoDrop(0.22, 1_500);
+    logger.observeRelease(
+      observation([
+        { type: FruitType.Grape, x: 0.12, y: 0.38 },
+        { type: FruitType.Strawberry, x: 0.22, y: 0.1 },
+      ]),
+    );
     const nextObs = { ...observation(), held: FruitType.Cherry, score: 233 };
     const entry = logger.observeAdvice(nextObs, { x: 0.1, signature: "sig-c", predictedGain: 0 }, 2_800);
     expect(entry?.id).toBe(1);

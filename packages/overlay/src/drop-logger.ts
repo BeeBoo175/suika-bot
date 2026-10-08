@@ -5,6 +5,11 @@ import type { BoardComparison, BoardFruit } from "./board-compare";
 import type { DropAdvice, DropCandidateSummary } from "./drop-advisor";
 
 const COORDINATE_ROUNDING = 100_000;
+/**
+ * A sent drop whose fruit has not appeared after this long is taken as ignored by the game, so the
+ * turn is closed instead of waiting for a fruit that is not coming.
+ */
+const LOST_DROP_MS = 3000;
 
 export interface PileSummary {
   readonly total: number;
@@ -135,6 +140,11 @@ export class DropLogger {
     if (this.pending && this.pending.key === key) {
       return null;
     }
+    // The game spawns the dropped fruit a moment after the release, and a fresh advice for the
+    // unchanged board can arrive in between; closing the turn then would log a board without it.
+    if (this.pending && this.awaitsRelease(this.pending, now)) {
+      return null;
+    }
     const held = fruitName(observation.held);
     const score = observation.score ?? 0;
     if (
@@ -171,6 +181,10 @@ export class DropLogger {
     this.pending.auto = true;
     this.pending.droppedX = worldX;
     this.pending.droppedAt = now;
+  }
+
+  private awaitsRelease(turn: PendingTurn, now: number): boolean {
+    return turn.droppedAt !== undefined && turn.releasedX === undefined && now - turn.droppedAt < LOST_DROP_MS;
   }
 
   /**
