@@ -20,6 +20,7 @@ from suika_learner.rollout import RewardConfig
 
 Policy = Callable[[np.ndarray], np.ndarray]
 DEAD_SCORE = -1e6
+VALUE_CHUNK_ROWS = 2048
 
 
 @dataclass(frozen=True)
@@ -83,9 +84,16 @@ def _bag_expected_values(
 
     active_flat = active.reshape(-1)
     active_obs = expanded.reshape(-1, obs_size)[active_flat]
-    rows = torch.from_numpy(active_obs).to(device, non_blocking=True)
-    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-        active_vals = network.forward_value(rows).float().cpu().numpy()
+    # Large pools put thousands of boards through the network at once; chunking keeps the GPU's
+    # activation memory small (the answers are the same) so a run leaves room for other programs.
+    chunks = []
+    for start in range(0, len(active_obs), VALUE_CHUNK_ROWS):
+        rows = torch.from_numpy(active_obs[start : start + VALUE_CHUNK_ROWS]).to(
+            device, non_blocking=True
+        )
+        with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            chunks.append(network.forward_value(rows).float().cpu().numpy())
+    active_vals = np.concatenate(chunks)
 
     values = np.zeros(count * bag_types, dtype=np.float32)
     values[active_flat] = active_vals

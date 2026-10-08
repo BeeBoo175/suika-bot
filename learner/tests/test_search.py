@@ -3,11 +3,12 @@
 import numpy as np
 import torch
 
+from suika_learner import search
 from suika_learner.env_pool import EnvPool
 from suika_learner.expert_data import ObservationLayout
 from suika_learner.log import Log
 from suika_learner.model import PolicyValueNet
-from suika_learner.search import SearchConfig, search_policy
+from suika_learner.search import SearchConfig, _bag_expected_values, search_policy
 
 LAYOUT = ObservationLayout(
     observation_size=199, max_fruits=64, fruit_fields=3, bag_types=5, columns=8
@@ -29,6 +30,25 @@ def test_env_pool_probe_is_non_destructive():
         stepped = pool.step(np.array([0, 1], dtype=np.int64))
         assert np.all(stepped.drops == 1)
         assert stepped.observations.shape == obs0.shape
+
+
+def test_chunked_value_evaluation_gives_the_same_expected_values(monkeypatch):
+    torch.manual_seed(1)
+    network = PolicyValueNet(LAYOUT).eval()
+    rng = np.random.default_rng(3)
+    boards = np.zeros((6, 4, LAYOUT.observation_size), dtype=np.float32)
+    tail = LAYOUT.max_fruits * LAYOUT.fruit_fields
+    boards[..., 0:30:3] = rng.integers(1, 6, size=(6, 4, 10))
+    boards[..., 1:30:3] = rng.uniform(0.05, 0.25, size=(6, 4, 10))
+    boards[..., 2:30:3] = rng.uniform(0.2, 0.4, size=(6, 4, 10))
+    boards[..., tail + 2 : tail + 2 + LAYOUT.bag_types] = rng.integers(0, 3, size=(6, 4, 5))
+    cpu = torch.device("cpu")
+
+    whole = _bag_expected_values(network, boards, cpu, use_bf16=False)
+    monkeypatch.setattr(search, "VALUE_CHUNK_ROWS", 7)
+    chunked = _bag_expected_values(network, boards, cpu, use_bf16=False)
+
+    np.testing.assert_allclose(chunked, whole, rtol=1e-5, atol=1e-6)
 
 
 def test_search_policy_chooses_valid_columns():
