@@ -331,6 +331,7 @@ def main() -> None:
                     top_k=args.search_top_k,
                     ply2_top_k=args.search_ply2_k,
                     prior_weight=args.prior_weight,
+                    exact_planning=args.exact_planning,
                 ),
             )
             player_label = _build_search_label(model_label, args.search_top_k, args.search_ply2_k)
@@ -348,12 +349,12 @@ def main() -> None:
                 baseline_policy = search_policy(
                     pool,
                     baseline_net,
-                    exact_planning=args.exact_planning,
                     device,
                     SearchConfig(
                         top_k=args.baseline_search_top_k,
                         ply2_top_k=args.baseline_search_ply2_k,
                         prior_weight=args.baseline_prior_weight,
+                        exact_planning=args.baseline_exact_planning,
                     ),
                 )
                 baseline_name = _build_search_label(
@@ -371,7 +372,6 @@ def main() -> None:
             baseline_policy = random_policy(pool.layout.columns, 0)
             baseline_name = "random columns"
         log.info(SOURCE, f"baseline {baseline_name} on the same games")
-                        exact_planning=args.baseline_exact_planning,
         baseline_start = time.monotonic()
         baseline = play(pool, baseline_policy, seeds, args.max_drops, log, starts)
         baseline_seconds = time.monotonic() - baseline_start
