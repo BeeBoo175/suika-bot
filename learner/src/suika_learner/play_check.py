@@ -286,6 +286,16 @@ def main() -> None:
         help="if > 0 with --baseline-search-top-k, expand top-K2 ply-2 follow-ups for baseline",
     )
     parser.add_argument(
+        "--exact-planning",
+        action="store_true",
+        help="search from the exact world (speeds and contacts kept) instead of fruit at rest",
+    )
+    parser.add_argument(
+        "--baseline-exact-planning",
+        action="store_true",
+        help="the same for the baseline's search",
+    )
+    parser.add_argument(
         "--baseline-prior-weight",
         type=float,
         default=0.02,
@@ -338,6 +348,7 @@ def main() -> None:
                 baseline_policy = search_policy(
                     pool,
                     baseline_net,
+                    exact_planning=args.exact_planning,
                     device,
                     SearchConfig(
                         top_k=args.baseline_search_top_k,
@@ -360,6 +371,7 @@ def main() -> None:
             baseline_policy = random_policy(pool.layout.columns, 0)
             baseline_name = "random columns"
         log.info(SOURCE, f"baseline {baseline_name} on the same games")
+                        exact_planning=args.baseline_exact_planning,
         baseline_start = time.monotonic()
         baseline = play(pool, baseline_policy, seeds, args.max_drops, log, starts)
         baseline_seconds = time.monotonic() - baseline_start

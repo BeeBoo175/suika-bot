@@ -365,6 +365,16 @@ class EnvPool:
         self.step_start(all_workers, columns)
         return self.step_finish(all_workers)
 
+    def set_exact_planning(self, enabled: bool) -> None:
+        """Chooses what `probe` and `probe2` simulate from: the exact world (every fruit's speed,
+        spin and contacts kept, as the real step continues it) or the fruit at rest, the default.
+        Only the Rust backend supports the exact world."""
+        if self._rust is None:
+            if enabled:
+                raise ValueError("exact planning needs the Rust backend")
+            return
+        self._rust.set_exact_planning(enabled)
+
     def probe(self, candidates: np.ndarray) -> ProbeBatch:
         """Non-destructively simulates K candidate columns per game across all workers."""
         arr = np.asarray(candidates, dtype=np.int64)

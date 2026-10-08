@@ -28,6 +28,9 @@ class SearchConfig:
     ply2_top_k: int = 0
     prior_weight: float = 0.02
     reward: RewardConfig = RewardConfig()
+    # Plan from the exact world (speeds, spins and contacts kept) instead of fruit rebuilt at rest,
+    # so a planned drop turns out as planned, as the browser's exact-state search does.
+    exact_planning: bool = False
 
 
 def _bag_expected_values(
@@ -130,6 +133,8 @@ def search_policy_with_targets(
 
     @torch.no_grad()
     def choose_with_targets(observations: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        # The pool may serve several policies in turn, so each call sets what it plans from.
+        pool.set_exact_planning(config.exact_planning)
         network.eval()
         rows = torch.from_numpy(observations).to(device, non_blocking=True)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):

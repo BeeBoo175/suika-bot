@@ -17,7 +17,7 @@ fn f32_as_pybytes<'py>(py: Python<'py>, data: &[f32]) -> Bound<'py, PyBytes> {
 use crate::fruit_queue::{
     at_rest, sample_drop_columns, step_until_calm, FruitQueue, CALM_QUIET_STEPS,
 };
-use crate::real_game::{FruitState, RealGame};
+use crate::real_game::{ExactState, FruitState, RealGame};
 
 const MAX_FRUITS: usize = 64;
 const FRUIT_FIELDS: usize = 3;
@@ -49,7 +49,37 @@ fn encode_observation(
 
 struct Ply1Entry {
     rest: Option<Vec<FruitState>>,
+    /// The world as the first drop left it, kept when planning continues the exact physics.
+    exact: Option<ExactState>,
     dead: bool,
+}
+
+/// What a lookahead starts from: the current board, the fruit dealt, and optionally the exact world.
+struct PlanContext {
+    rest: Vec<FruitState>,
+    held: u8,
+    next: u8,
+    bag: [f32; BAG_TYPES],
+    /// Present when planning continues the exact physics (speeds, spins and contact state kept)
+    /// instead of rebuilding the board from fruit at rest.
+    exact: Option<ExactState>,
+}
+
+impl PlanContext {
+    fn open(&self) -> RealGame {
+        match &self.exact {
+            Some(state) => RealGame::from_exact_state(state),
+            None => RealGame::new(&self.rest),
+        }
+    }
+}
+
+/// Opens a game on the world a first drop left behind, from the exact copy when one was kept.
+fn open_after_first_drop(entry: &Ply1Entry) -> RealGame {
+    match &entry.exact {
+        Some(state) => RealGame::from_exact_state(state),
+        None => RealGame::new(entry.rest.as_ref().expect("a surviving first drop keeps its board")),
+    }
 }
 
 struct RustSuikaEnv {
@@ -147,7 +177,7 @@ impl RustSuikaEnv {
         ))
     }
 
-    fn snapshot_context(&self) -> Result<(Vec<FruitState>, u8, u8, [f32; BAG_TYPES]), String> {
+    fn snapshot_context(&self, exact_planning: bool) -> Result<PlanContext, String> {
         let game = self
             .game
             .as_ref()
@@ -155,9 +185,13 @@ impl RustSuikaEnv {
         if game.is_dead() {
             return Err("the game is over; reset before probing".to_string());
         }
-        let rest = at_rest(&game.snapshot());
-        let bag = self.queue.as_ref().unwrap().remaining();
-        Ok((rest, self.held, self.next, bag))
+        Ok(PlanContext {
+            rest: at_rest(&game.snapshot()),
+            held: self.held,
+            next: self.next,
+            bag: self.queue.as_ref().unwrap().remaining(),
+            exact: exact_planning.then(|| game.capture()),
+        })
     }
 }
 
@@ -165,6 +199,7 @@ impl RustSuikaEnv {
 struct RustPool {
     envs: Vec<RustSuikaEnv>,
     columns: usize,
+    exact_planning: bool,
 }
 
 #[pymethods]
@@ -175,7 +210,17 @@ impl RustPool {
             return Err(PyValueError::new_err("need size >= 1 and columns >= 2"));
         }
         let envs = (0..size).map(|_| RustSuikaEnv::new(columns)).collect();
-        Ok(Self { envs, columns })
+        Ok(Self {
+            envs,
+            columns,
+            exact_planning: false,
+        })
+    }
+
+    /// Chooses what lookaheads (`probe`, `probe2`) simulate from: the exact world (speeds, spins
+    /// and contacts kept, as the real step continues it) or the fruit at rest, the default.
+    fn set_exact_planning(&mut self, enabled: bool) {
+        self.exact_planning = enabled;
     }
 
     #[getter]
@@ -326,10 +371,11 @@ impl RustPool {
             }
         }
         let cols_count = self.columns;
-        let contexts: Vec<_> = self
+        let exact_planning = self.exact_planning;
+        let contexts: Vec<PlanContext> = self
             .envs
             .iter()
-            .map(|e| e.snapshot_context())
+            .map(|e| e.snapshot_context(exact_planning))
             .collect::<Result<Vec<_>, _>>()
             .map_err(PyValueError::new_err)?;
 
@@ -346,19 +392,21 @@ impl RustPool {
             bool,
             i64,
             Option<Vec<FruitState>>,
+            Option<ExactState>,
         )> = py.allow_threads(|| {
             tasks
                 .par_iter()
                 .map(|&(g, _ki, col)| {
-                    let (ref rest, held, next, bag) = contexts[g];
-                    let drop_x = sample_drop_columns(held, cols_count)[col];
-                    let mut sim = RealGame::new(rest);
-                    sim.drop_fruit(held, drop_x);
+                    let ctx = &contexts[g];
+                    let drop_x = sample_drop_columns(ctx.held, cols_count)[col];
+                    let mut sim = ctx.open();
+                    sim.drop_fruit(ctx.held, drop_x);
                     step_until_calm(&mut sim, CALM_QUIET_STEPS);
                     let dead = sim.is_dead();
                     let after = sim.snapshot();
-                    let obs = encode_observation(&after, next, CHERRY, bag);
+                    let obs = encode_observation(&after, ctx.next, CHERRY, ctx.bag);
                     let cached_rest = if dead { None } else { Some(at_rest(&after)) };
+                    let cached_exact = (exact_planning && !dead).then(|| sim.capture());
                     (
                         g,
                         col,
@@ -367,6 +415,7 @@ impl RustPool {
                         dead,
                         after.len() as i64,
                         cached_rest,
+                        cached_exact,
                     )
                 })
                 .collect()
@@ -380,11 +429,12 @@ impl RustPool {
         let mut score_gain = Vec::with_capacity(total);
         let mut died = Vec::with_capacity(total);
         let mut fruit_count = Vec::with_capacity(total);
-        for (g, col, obs, gain, dead, fc, cached_rest) in results {
+        for (g, col, obs, gain, dead, fc, cached_rest, cached_exact) in results {
             self.envs[g].ply1_cache.insert(
                 col,
                 Ply1Entry {
                     rest: cached_rest,
+                    exact: cached_exact,
                     dead,
                 },
             );
@@ -416,10 +466,11 @@ impl RustPool {
             return Err(PyValueError::new_err("probe2 requires K1 >= 1 and K2 >= 1"));
         }
         let cols_count = self.columns;
-        let contexts: Vec<_> = self
+        let exact_planning = self.exact_planning;
+        let contexts: Vec<PlanContext> = self
             .envs
             .iter()
-            .map(|e| e.snapshot_context())
+            .map(|e| e.snapshot_context(exact_planning))
             .collect::<Result<Vec<_>, _>>()
             .map_err(PyValueError::new_err)?;
 
@@ -442,31 +493,38 @@ impl RustPool {
             }
         }
         if !missing.is_empty() {
-            let computed: Vec<(usize, usize, Option<Vec<FruitState>>, bool)> =
-                py.allow_threads(|| {
-                    missing
-                        .par_iter()
-                        .map(|&(g, c1)| {
-                            let (ref rest, held, _next, _bag) = contexts[g];
-                            let drop_x = sample_drop_columns(held, cols_count)[c1];
-                            let mut sim = RealGame::new(rest);
-                            sim.drop_fruit(held, drop_x);
-                            step_until_calm(&mut sim, CALM_QUIET_STEPS);
-                            let dead = sim.is_dead();
-                            let next_rest = if dead {
-                                None
-                            } else {
-                                Some(at_rest(&sim.snapshot()))
-                            };
-                            (g, c1, next_rest, dead)
-                        })
-                        .collect()
-                });
-            for (g, c1, next_rest, dead) in computed {
+            let computed: Vec<(
+                usize,
+                usize,
+                Option<Vec<FruitState>>,
+                Option<ExactState>,
+                bool,
+            )> = py.allow_threads(|| {
+                missing
+                    .par_iter()
+                    .map(|&(g, c1)| {
+                        let ctx = &contexts[g];
+                        let drop_x = sample_drop_columns(ctx.held, cols_count)[c1];
+                        let mut sim = ctx.open();
+                        sim.drop_fruit(ctx.held, drop_x);
+                        step_until_calm(&mut sim, CALM_QUIET_STEPS);
+                        let dead = sim.is_dead();
+                        let next_rest = if dead {
+                            None
+                        } else {
+                            Some(at_rest(&sim.snapshot()))
+                        };
+                        let next_exact = (exact_planning && !dead).then(|| sim.capture());
+                        (g, c1, next_rest, next_exact, dead)
+                    })
+                    .collect()
+            });
+            for (g, c1, next_rest, next_exact, dead) in computed {
                 self.envs[g].ply1_cache.insert(
                     c1,
                     Ply1Entry {
                         rest: next_rest,
+                        exact: next_exact,
                         dead,
                     },
                 );
@@ -487,13 +545,13 @@ impl RustPool {
                     if entry.dead || entry.rest.is_none() {
                         return ([0.0f32; OBSERVATION_SIZE], 0.0, true, MAX_FRUITS as i64);
                     }
-                    let (_rest0, _held, next, bag) = &contexts[g];
-                    let drop_x2 = sample_drop_columns(*next, cols_count)[c2];
-                    let mut sim2 = RealGame::new(entry.rest.as_ref().unwrap());
-                    sim2.drop_fruit(*next, drop_x2);
+                    let ctx = &contexts[g];
+                    let drop_x2 = sample_drop_columns(ctx.next, cols_count)[c2];
+                    let mut sim2 = open_after_first_drop(entry);
+                    sim2.drop_fruit(ctx.next, drop_x2);
                     step_until_calm(&mut sim2, CALM_QUIET_STEPS);
                     let after2 = sim2.snapshot();
-                    let obs = encode_observation(&after2, CHERRY, CHERRY, *bag);
+                    let obs = encode_observation(&after2, CHERRY, CHERRY, ctx.bag);
                     (obs, sim2.score as f32, sim2.is_dead(), after2.len() as i64)
                 })
                 .collect()

@@ -313,6 +313,11 @@ def _arguments() -> argparse.Namespace:
         default=0,
         help="if > 0, expand top-K2 ply-2 follow-ups for self-play and in-run eval",
     )
+    parser.add_argument(
+        "--exact-planning",
+        action="store_true",
+        help="plan self-play and in-run tests from the exact world instead of fruit at rest",
+    )
     parser.add_argument("--policy-weight", type=float, default=1.0, help="search policy CE weight")
     parser.add_argument("--kl-weight", type=float, default=0.10, help="anchor KL weight")
     parser.add_argument(
@@ -385,7 +390,11 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
         kl_weight=args.kl_weight,
         policy_weight=args.policy_weight,
     )
-    search_cfg = SearchConfig(top_k=args.search_top_k, ply2_top_k=args.search_ply2_k)
+    search_cfg = SearchConfig(
+        top_k=args.search_top_k,
+        ply2_top_k=args.search_ply2_k,
+        exact_planning=args.exact_planning,
+    )
     search_tag = _search_tag(search_cfg)
     optimizer = torch.optim.AdamW(
         online.parameters(), lr=td_cfg.learning_rate, weight_decay=td_cfg.weight_decay
