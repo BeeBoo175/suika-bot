@@ -51,6 +51,31 @@ def test_chunked_value_evaluation_gives_the_same_expected_values(monkeypatch):
     np.testing.assert_allclose(chunked, whole, rtol=1e-5, atol=1e-6)
 
 
+class _NextFruitValue:
+    """A stand-in network whose value is the type of the fruit dealt next."""
+
+    layout = LAYOUT
+
+    def forward_value(self, rows: torch.Tensor) -> torch.Tensor:
+        return rows[:, LAYOUT.max_fruits * LAYOUT.fruit_fields + 1]
+
+
+def test_risk_aversion_mixes_in_the_worst_fruit_the_bag_can_deal():
+    tail = LAYOUT.max_fruits * LAYOUT.fruit_fields
+    board = np.zeros((1, LAYOUT.observation_size), dtype=np.float32)
+    board[0, tail + 2 : tail + 2 + LAYOUT.bag_types] = [1, 0, 2, 0, 1]
+    cpu = torch.device("cpu")
+    network = _NextFruitValue()
+
+    plain = _bag_expected_values(network, board, cpu, use_bf16=False)
+    cautious = _bag_expected_values(network, board, cpu, use_bf16=False, risk_aversion=0.5)
+    worst_only = _bag_expected_values(network, board, cpu, use_bf16=False, risk_aversion=1.0)
+
+    np.testing.assert_allclose(plain, [3.0])
+    np.testing.assert_allclose(cautious, [2.0])
+    np.testing.assert_allclose(worst_only, [1.0])
+
+
 def test_search_policy_chooses_valid_columns():
     torch.manual_seed(0)
     network = PolicyValueNet(LAYOUT).eval()

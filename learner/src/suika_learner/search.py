@@ -32,6 +32,9 @@ class SearchConfig:
     # Plan from the exact world (speeds, spins and contacts kept) instead of fruit rebuilt at rest,
     # so a planned drop turns out as planned, as the browser's exact-state search does.
     exact_planning: bool = False
+    # Share of the worst next-fruit answer mixed into the expected value of a move, 0 for the plain
+    # expectation: a move that is fine for most fruit but fatal for one is ranked lower.
+    risk_aversion: float = 0.0
 
 
 def _bag_expected_values(
@@ -41,11 +44,13 @@ def _bag_expected_values(
     use_bf16: bool,
     fill_held_from_bag: bool = False,
     dead_mask: np.ndarray | None = None,
+    risk_aversion: float = 0.0,
 ) -> np.ndarray:
     """Computes E_{fruit ~ bag}[V(s')] for [..., obs_size] without peeking at future RNG.
 
     Skips GPU evaluation for dead leaves and zero-weight bag entries (bit-identical math, ~2x less
-    GPU inference work).
+    GPU inference work). With `risk_aversion` r the result is (1 - r) * expectation + r * the value
+    after the worst fruit the bag can still deal.
     """
     leading_shape = probe_obs.shape[:-1]
     obs_size = probe_obs.shape[-1]
@@ -97,7 +102,12 @@ def _bag_expected_values(
 
     values = np.zeros(count * bag_types, dtype=np.float32)
     values[active_flat] = active_vals
-    expected = (values.reshape(count, bag_types) * weights).sum(axis=1)
+    per_draw = values.reshape(count, bag_types)
+    expected = (per_draw * weights).sum(axis=1)
+    if risk_aversion > 0.0:
+        worst = np.where(active, per_draw, np.inf).min(axis=1)
+        worst = np.where(np.isinf(worst), 0.0, worst)
+        expected = (1.0 - risk_aversion) * expected + risk_aversion * worst
     return expected.reshape(leading_shape)
 
 
@@ -157,7 +167,12 @@ def search_policy_with_targets(
 
         if ply2_k <= 0:
             expected_v = _bag_expected_values(
-                network, probed1.observations, device, use_bf16, dead_mask=probed1.died
+                network,
+                probed1.observations,
+                device,
+                use_bf16,
+                dead_mask=probed1.died,
+                risk_aversion=config.risk_aversion,
             )
             q1 = r1 + reward.discount * expected_v + config.prior_weight * priors
             q1 = np.where(probed1.died, DEAD_SCORE + config.prior_weight * priors, q1)
@@ -180,6 +195,7 @@ def search_policy_with_targets(
                 use_bf16,
                 fill_held_from_bag=True,
                 dead_mask=dead_branch,
+                risk_aversion=config.risk_aversion,
             )
             r2 = _step_reward(probed2.score_gain, probed2.fruit_count, reward)
             q2 = (

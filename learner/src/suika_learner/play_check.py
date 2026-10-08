@@ -291,6 +291,12 @@ def main() -> None:
         help="search from the exact world (speeds and contacts kept) instead of fruit at rest",
     )
     parser.add_argument(
+        "--risk-aversion",
+        type=float,
+        default=0.0,
+        help="share of the worst next-fruit answer mixed into a move's expected value (0 = plain)",
+    )
+    parser.add_argument(
         "--baseline-exact-planning",
         action="store_true",
         help="the same for the baseline's search",
@@ -332,6 +338,7 @@ def main() -> None:
                     ply2_top_k=args.search_ply2_k,
                     prior_weight=args.prior_weight,
                     exact_planning=args.exact_planning,
+                    risk_aversion=args.risk_aversion,
                 ),
             )
             player_label = _build_search_label(model_label, args.search_top_k, args.search_ply2_k)
