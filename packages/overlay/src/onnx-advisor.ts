@@ -12,6 +12,7 @@ import type {
   RestlessFruit,
   WorldPoint,
 } from "./drop-advisor";
+import { blendedDrawValue } from "./draw-value";
 import { EvaluationGuard } from "./evaluation-guard";
 import { openSim, type SimSource, sourceAtRest, sourceFromGame, sourceFromObservation } from "./sim-source";
 
@@ -39,6 +40,10 @@ const CLUTTER_PENALTY = 0.015;
 const REWARD_SCALE = 0.01;
 const DISCOUNT = 0.997;
 const PRIOR_WEIGHT = 0.02;
+// Share of the worst next-fruit answer mixed into a move's value. Simulator runs (exact planning, 512
+// holdout games) with 0.3 raised the 10th-percentile score and the share of games over 3k at no cost
+// to the mean; 0.6 gave up mean score. The Python search's default is 0 so training is unchanged.
+export const DEFAULT_RISK_AVERSION = 0.3;
 const DEFAULT_ORT_CDN = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/";
 
 export interface OnnxInferenceSession {
@@ -51,6 +56,8 @@ export interface OnnxAdvisorOptions {
   readonly searchTopK?: number;
   /** Number of top policy columns to expand at ply-2 for the known next fruit (0 = 1-ply only). */
   readonly searchPly2K?: number;
+  /** Share of the worst next-fruit answer mixed into each move's value (0 = plain expectation). */
+  readonly riskAversion?: number;
   readonly columns?: number;
   /** Optional URL to auto-fetch a .onnx model file (used in dev mode). */
   readonly modelUrl?: string;
@@ -391,6 +398,7 @@ async function scoreTwoPlyCandidates(
   bag: readonly number[],
   dropXs: readonly number[],
   logProbs: Float32Array,
+  riskAversion: number,
 ): Promise<{ readonly ranked: RankedCandidate[]; readonly branches: number; readonly exact: boolean }> {
   const ply1Obs = new Float32Array(aliveIndices.length * OBSERVATION_SIZE);
   for (let idx = 0; idx < aliveIndices.length; idx += 1) {
@@ -461,10 +469,7 @@ async function scoreTwoPlyCandidates(
     }
     const { values } = await session.run(batchObs, batchCount);
     for (let leafIdx = 0; leafIdx < aliveLeaves.length; leafIdx += 1) {
-      let expectedVal = 0;
-      draws.forEach((draw, drawIdx) => {
-        expectedVal += draw.weight * values[leafIdx * draws.length + drawIdx]!;
-      });
+      const expectedVal = blendedDrawValue(draws, values, leafIdx * draws.length, riskAversion);
       expectedByLeaf.set(aliveLeaves[leafIdx]!, expectedVal);
     }
   }
@@ -531,6 +536,7 @@ export async function chooseColumnInBrowser(
   searchTopK: number,
   bag: readonly number[],
   searchPly2K = 0,
+  riskAversion = 0,
 ): Promise<BrowserChoice> {
   const held = observation.held;
   const next = observation.next ?? FruitType.Cherry;
@@ -600,7 +606,18 @@ export async function chooseColumnInBrowser(
       ranked,
       branches,
       exact: secondDropExact,
-    } = await scoreTwoPlyCandidates(session, sims, aliveIndices, next, columns, searchPly2K, bag, dropXs, logProbs);
+    } = await scoreTwoPlyCandidates(
+      session,
+      sims,
+      aliveIndices,
+      next,
+      columns,
+      searchPly2K,
+      bag,
+      dropXs,
+      logProbs,
+      riskAversion,
+    );
     const winner = ranked[0]!;
     return {
       col: winner.col,
@@ -631,10 +648,7 @@ export async function chooseColumnInBrowser(
   const ranked: RankedCandidate[] = [];
   for (let idx = 0; idx < aliveIndices.length; idx += 1) {
     const sim = sims[aliveIndices[idx]!]!;
-    let expectedVal = 0;
-    draws.forEach((draw, drawIndex) => {
-      expectedVal += draw.weight * values[idx * draws.length + drawIndex]!;
-    });
+    const expectedVal = blendedDrawValue(draws, values, idx * draws.length, riskAversion);
     const r1 = stepReward(sim.scoreGain, sim.fruitCount);
     const total = r1 + DISCOUNT * expectedVal + PRIOR_WEIGHT * logProbs[sim.col]!;
     ranked.push({
@@ -671,6 +685,7 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
   const columns = options.columns ?? DEFAULT_COLUMNS;
   const searchTopK = options.searchTopK ?? 8;
   const searchPly2K = options.searchPly2K ?? 4;
+  const riskAversion = options.riskAversion ?? DEFAULT_RISK_AVERSION;
   const wasmPaths = options.wasmPaths ?? DEFAULT_ORT_CDN;
   const buildSession = options.createSession ?? ((bytes: Uint8Array) => createOrtSession(bytes, wasmPaths));
 
@@ -727,7 +742,15 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
     const ticket = guard.begin();
     requestedKey = key;
     const startedAt = now();
-    void chooseColumnInBrowser(active, observation, columns, searchTopK, bagTracker.remaining(), searchPly2K)
+    void chooseColumnInBrowser(
+      active,
+      observation,
+      columns,
+      searchTopK,
+      bagTracker.remaining(),
+      searchPly2K,
+      riskAversion,
+    )
       .then((choice) => {
         if (disposed || !guard.isCurrent(ticket) || key !== requestedKey) {
           return;
