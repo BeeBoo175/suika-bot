@@ -1,0 +1,95 @@
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from suika_learner import pipeline
+from suika_learner.afterstate import FINISHED_FILE
+from suika_learner.log import Log
+from suika_learner.pipeline import Stage, build_stages, final_model, run_stages
+
+
+def value_after(arguments: tuple[str, ...], flag: str) -> str:
+    return arguments[arguments.index(flag) + 1]
+
+
+def test_each_stage_starts_from_the_model_the_previous_stage_wrote():
+    _, imitation, warm_up, distillation = build_stages("rebuild-test", 4)
+
+    assert value_after(imitation.arguments, "--output") == str(imitation.output)
+    assert value_after(warm_up.arguments, "--init") == str(imitation.output)
+    assert value_after(distillation.arguments, "--init") == str(warm_up.output.with_name("best.pt"))
+    assert distillation.output.parent.name == "rebuild-test-distill"
+    assert final_model("rebuild-test") == distillation.output.with_name("best.pt")
+
+
+def test_an_afterstate_stage_is_finished_only_by_its_end_marker_not_by_best_pt():
+    _, _, warm_up, distillation = build_stages("rebuild-test", 4)
+
+    assert warm_up.output.name == FINISHED_FILE
+    assert distillation.output.name == FINISHED_FILE
+
+
+def test_the_seed_reaches_every_training_stage():
+    _, imitation, warm_up, distillation = build_stages("rebuild-test", 7)
+
+    for stage in (imitation, warm_up, distillation):
+        assert value_after(stage.arguments, "--seed") == "7"
+
+
+def test_distillation_searches_two_drops_ahead_and_the_warm_up_does_not():
+    _, _, warm_up, distillation = build_stages("rebuild-test", 4)
+
+    assert "--search-ply2-k" not in warm_up.arguments
+    assert int(value_after(distillation.arguments, "--search-ply2-k")) > 0
+
+
+def test_stages_with_an_existing_output_are_skipped(tmp_path: Path, monkeypatch):
+    finished = tmp_path / "model.pt"
+    finished.write_bytes(b"weights")
+    stage = Stage("imitation", "suika_learner.imitation", (), finished)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(pipeline.subprocess, "run", lambda command, **_: calls.append(command))
+
+    run_stages([stage], Log(echo=False), dry_run=False)
+
+    assert calls == []
+
+
+def test_a_dry_run_runs_nothing(tmp_path: Path, monkeypatch):
+    stage = Stage("imitation", "suika_learner.imitation", (), tmp_path / "model.pt")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(pipeline.subprocess, "run", lambda command, **_: calls.append(command))
+
+    run_stages([stage], Log(echo=False), dry_run=True)
+
+    assert calls == []
+
+
+def test_a_failing_stage_stops_the_pipeline_before_the_next_one(tmp_path: Path, monkeypatch):
+    first = Stage("first", "suika_learner.imitation", (), tmp_path / "first.pt")
+    second = Stage("second", "suika_learner.afterstate", (), tmp_path / "second.pt")
+    calls: list[list[str]] = []
+
+    def fail(command, **_):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, returncode=1)
+
+    monkeypatch.setattr(pipeline.subprocess, "run", fail)
+
+    with pytest.raises(SystemExit, match="first failed"):
+        run_stages([first, second], Log(echo=False), dry_run=False)
+
+    assert len(calls) == 1
+
+
+def test_a_stage_that_exits_cleanly_but_leaves_no_output_is_an_error(tmp_path: Path, monkeypatch):
+    stage = Stage("imitation", "suika_learner.imitation", (), tmp_path / "model.pt")
+    monkeypatch.setattr(
+        pipeline.subprocess,
+        "run",
+        lambda command, **_: subprocess.CompletedProcess(command, returncode=0),
+    )
+
+    with pytest.raises(SystemExit, match="imitation failed"):
+        run_stages([stage], Log(echo=False), dry_run=False)

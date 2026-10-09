@@ -24,6 +24,7 @@ suika-imitate = "suika_learner.imitation:main"
 suika-play-check = "suika_learner.play_check:main"
 suika-practice = "suika_learner.practice:main"
 suika-afterstate = "suika_learner.afterstate:main"
+suika-pipeline = "suika_learner.pipeline:main"
 suika-export-onnx = "suika_learner.export_onnx:main"
 
 # CUDA 12.8 builds of PyTorch; uv picks them for torch only.

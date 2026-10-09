@@ -55,6 +55,8 @@ from suika_learner.transitions import (
 )
 
 SOURCE = "afterstate"
+# Written only when a run ends normally; `best.pt` exists from round 0 and cannot show completion.
+FINISHED_FILE = "finished.txt"
 EVAL_FIRST_SEED = 200_000
 
 
@@ -612,6 +614,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
         f"stopped ({stop_reason}); best {search_tag} mean {best_mean:.1f}, "
         f"saved in {run_dir / BEST_FILE}",
     )
+    (run_dir / FINISHED_FILE).write_text(stop_reason + "\n", encoding="utf-8")
 
 
 def main() -> None:
