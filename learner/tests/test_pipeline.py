@@ -14,31 +14,33 @@ def value_after(arguments: tuple[str, ...], flag: str) -> str:
 
 
 def test_each_stage_starts_from_the_model_the_previous_stage_wrote():
-    _, imitation, warm_up, distillation = build_stages("rebuild-test", 4)
+    _, imitation, warm_up, distillation, exact = build_stages("rebuild-test", 4)
 
     assert value_after(imitation.arguments, "--output") == str(imitation.output)
     assert value_after(warm_up.arguments, "--init") == str(imitation.output)
     assert value_after(distillation.arguments, "--init") == str(warm_up.output.with_name("best.pt"))
     assert distillation.output.parent.name == "rebuild-test-distill"
-    assert final_model("rebuild-test") == distillation.output.with_name("best.pt")
+    assert value_after(exact.arguments, "--init") == str(distillation.output.with_name("best.pt"))
+    assert final_model("rebuild-test") == exact.output.with_name("ckpt-r0060.pt")
 
 
 def test_an_afterstate_stage_is_finished_only_by_its_end_marker_not_by_best_pt():
-    _, _, warm_up, distillation = build_stages("rebuild-test", 4)
+    _, _, warm_up, distillation, exact = build_stages("rebuild-test", 4)
 
     assert warm_up.output.name == FINISHED_FILE
     assert distillation.output.name == FINISHED_FILE
+    assert exact.output.name == FINISHED_FILE
 
 
 def test_the_seed_reaches_every_training_stage():
-    _, imitation, warm_up, distillation = build_stages("rebuild-test", 7)
+    _, imitation, warm_up, distillation, exact = build_stages("rebuild-test", 7)
 
-    for stage in (imitation, warm_up, distillation):
+    for stage in (imitation, warm_up, distillation, exact):
         assert value_after(stage.arguments, "--seed") == "7"
 
 
 def test_distillation_searches_two_drops_ahead_and_the_warm_up_does_not():
-    _, _, warm_up, distillation = build_stages("rebuild-test", 4)
+    _, _, warm_up, distillation, exact = build_stages("rebuild-test", 4)
 
     assert "--search-ply2-k" not in warm_up.arguments
     assert int(value_after(distillation.arguments, "--search-ply2-k")) > 0
@@ -93,3 +95,11 @@ def test_a_stage_that_exits_cleanly_but_leaves_no_output_is_an_error(tmp_path: P
 
     with pytest.raises(SystemExit, match="imitation failed"):
         run_stages([stage], Log(echo=False), dry_run=False)
+
+
+def test_exact_self_play_plans_from_the_exact_world_and_saves_its_last_round_without_early_stop():
+    *_, exact = build_stages("rebuild-test", 4)
+
+    assert "--exact-planning" in exact.arguments
+    assert value_after(exact.arguments, "--save-every") == value_after(exact.arguments, "--rounds")
+    assert int(value_after(exact.arguments, "--patience")) >= 1000
