@@ -10,6 +10,7 @@ from suika_learner.afterstate import TdConfig, expectile_loss, td_update_steps
 from suika_learner.expert_data import ExpertData, ObservationLayout
 from suika_learner.model import PolicyValueNet
 from suika_learner.rollout import RewardConfig
+from suika_learner.starts import NearDeathRing, StartSampler
 from suika_learner.transitions import (
     MIRROR_AXIS_X,
     TransitionBatch,
@@ -211,3 +212,38 @@ def test_td_update_policy_loss_is_zero_on_grandmaster_rows_and_positive_on_self_
         np.random.default_rng(0),
     )
     assert mixed["policyLoss"] > 0.0
+
+
+def test_near_death_ring_wraps_and_gates_start_sampler():
+    ring = NearDeathRing(capacity=4, obs_size=LAYOUT.observation_size)
+    rows = np.zeros((6, LAYOUT.observation_size), dtype=np.float32)
+    for i in range(6):
+        rows[i, 0:3] = (float(i + 1), 0.14, 0.35)
+    ring.add(rows[:3])
+    assert ring.size == 3
+    ring.add(rows[3:])
+    assert ring.size == 4
+
+    data = _dummy_expert_data()
+    # Ring has 4 rows, min_ready=5 -> sampler must not draw from ring yet.
+    sampler_not_ready = StartSampler(
+        data,
+        late_share=0.0,
+        rng=np.random.default_rng(0),
+        near_death_share=1.0,
+        near_death_ring=ring,
+        near_death_min_ready=5,
+    )
+    assert all(start is None for start in sampler_not_ready.sample(10))
+
+    # Once ready (min_ready=4), sampler draws valid boards from the ring.
+    sampler_ready = StartSampler(
+        data,
+        late_share=0.0,
+        rng=np.random.default_rng(0),
+        near_death_share=1.0,
+        near_death_ring=ring,
+        near_death_min_ready=4,
+    )
+    drawn = sampler_ready.sample(10)
+    assert all(start is not None and len(start["board"]) == 1 for start in drawn)

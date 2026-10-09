@@ -14,6 +14,10 @@ from suika_learner.expert_data import ExpertData
 
 # Boards this many drops into a recorded game or later hold enough fruit to be worth starting from.
 MIN_START_DROP = 50
+NEAR_DEATH_MIN_BEFORE = 20
+NEAR_DEATH_MAX_BEFORE = 60
+NEAR_DEATH_MIN_READY = 2000
+NEAR_DEATH_RING_CAPACITY = 20_000
 
 
 def board_from_row(row: np.ndarray, max_fruits: int, fruit_fields: int) -> list[dict]:
@@ -24,29 +28,99 @@ def board_from_row(row: np.ndarray, max_fruits: int, fruit_fields: int) -> list[
     ]
 
 
-class StartSampler:
-    """Draws starts: a share `late_share` from recorded boards, the rest from an empty container."""
+class NearDeathRing:
+    """Fixed-capacity ring buffer of observation rows saved 20–60 drops before self-play deaths."""
 
-    def __init__(self, data: ExpertData, late_share: float, rng: np.random.Generator):
+    def __init__(self, capacity: int, obs_size: int):
+        self.capacity = capacity
+        self._rows = np.zeros((capacity, obs_size), dtype=np.float32)
+        self.size = 0
+        self._cursor = 0
+
+    def add(self, rows: np.ndarray) -> None:
+        count = len(rows)
+        if count == 0:
+            return
+        if count >= self.capacity:
+            self._rows[:] = rows[count - self.capacity :]
+            self.size = self.capacity
+            self._cursor = 0
+            return
+        first = min(count, self.capacity - self._cursor)
+        self._rows[self._cursor : self._cursor + first] = rows[:first]
+        rem = count - first
+        if rem > 0:
+            self._rows[:rem] = rows[first:]
+        self._cursor = (self._cursor + count) % self.capacity
+        self.size = min(self.size + count, self.capacity)
+
+    def sample_row(self, rng: np.random.Generator) -> np.ndarray:
+        return self._rows[rng.integers(self.size)]
+
+
+class StartSampler:
+    """Draws starts: shares from near-death ring and recorded boards, the rest empty."""
+
+    def __init__(
+        self,
+        data: ExpertData,
+        late_share: float,
+        rng: np.random.Generator,
+        near_death_share: float = 0.0,
+        near_death_ring: NearDeathRing | None = None,
+        near_death_min_ready: int = NEAR_DEATH_MIN_READY,
+    ):
         if not 0 <= late_share <= 1:
             raise ValueError(f"late_share must lie in 0..1, not {late_share}")
+        if not 0 <= near_death_share <= 1 or late_share + near_death_share > 1.0 + 1e-9:
+            raise ValueError(
+                f"late_share + near_death_share must lie in 0..1, "
+                f"got {late_share} + {near_death_share}"
+            )
         self._rows = data.observations[data.drops >= MIN_START_DROP]
         if late_share > 0 and len(self._rows) == 0:
             raise ValueError(f"no recorded board is {MIN_START_DROP} drops or more into its game")
         self._layout = data.layout
         self._late_share = late_share
+        self._near_death_share = near_death_share
+        self._near_death_ring = near_death_ring
+        self._near_death_min_ready = near_death_min_ready
         self._rng = rng
 
     def sample(self, count: int) -> list[dict | None]:
         starts: list[dict | None] = []
+        ring_ready = (
+            self._near_death_ring is not None
+            and self._near_death_share > 0
+            and self._near_death_ring.size >= self._near_death_min_ready
+        )
         for _ in range(count):
-            if self._rng.random() >= self._late_share:
-                starts.append(None)
+            roll = self._rng.random()
+            if ring_ready and roll < self._near_death_share:
+                assert self._near_death_ring is not None
+                row = self._near_death_ring.sample_row(self._rng)
+                starts.append(
+                    {
+                        "board": board_from_row(
+                            row, self._layout.max_fruits, self._layout.fruit_fields
+                        )
+                    }
+                )
                 continue
-            row = self._rows[self._rng.integers(len(self._rows))]
-            starts.append(
-                {"board": board_from_row(row, self._layout.max_fruits, self._layout.fruit_fields)}
+            late_cutoff = (
+                self._near_death_share + self._late_share if ring_ready else self._late_share
             )
+            if roll < late_cutoff:
+                row = self._rows[self._rng.integers(len(self._rows))]
+                starts.append(
+                    {
+                        "board": board_from_row(
+                            row, self._layout.max_fruits, self._layout.fruit_fields
+                        )
+                    }
+                )
+                continue
+            starts.append(None)
         return starts
 
 

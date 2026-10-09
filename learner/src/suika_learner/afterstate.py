@@ -18,6 +18,7 @@ import argparse
 import copy
 import time
 import traceback
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -38,7 +39,13 @@ from suika_learner.ppo import explained_variance
 from suika_learner.practice import BEST_FILE, LOG_FILE, StopRequest, summarise
 from suika_learner.rollout import RewardConfig
 from suika_learner.search import SearchConfig, search_policy, search_policy_with_targets
-from suika_learner.starts import StartSampler
+from suika_learner.starts import (
+    NEAR_DEATH_MAX_BEFORE,
+    NEAR_DEATH_MIN_BEFORE,
+    NEAR_DEATH_RING_CAPACITY,
+    NearDeathRing,
+    StartSampler,
+)
 from suika_learner.transitions import (
     TransitionBatch,
     TransitionBuffer,
@@ -201,6 +208,8 @@ def _collect_afterstate_steps(
     sample_temp: float,
     next_seed: int,
     rng: np.random.Generator,
+    near_death_ring: NearDeathRing | None = None,
+    slot_histories: list[deque[np.ndarray]] | None = None,
 ) -> tuple[TransitionBatch, np.ndarray, int, list[int], dict]:
     choose = search_policy_with_targets(
         pool,
@@ -244,6 +253,9 @@ def _collect_afterstate_steps(
         rew_hist[t] = step_r
         died_hist[t] = batch.died
         done_hist[t] = done
+        if slot_histories is not None:
+            for g in range(pool.size):
+                slot_histories[g].append(observations[g].copy())
         act_watch.append(actions[:watched].copy())
         prob_watch.append(probs[:watched].copy())
         gain_watch.append(batch.score_gain[:watched].copy())
@@ -253,6 +265,13 @@ def _collect_afterstate_steps(
         if ended:
             for g in ended:
                 ep_drops.append(int(batch.drops[g]))
+                if slot_histories is not None:
+                    if near_death_ring is not None and batch.died[g]:
+                        hist = list(slot_histories[g])
+                        if len(hist) > NEAR_DEATH_MIN_BEFORE:
+                            saved = np.stack(hist[:-NEAR_DEATH_MIN_BEFORE], axis=0)
+                            near_death_ring.add(saved)
+                    slot_histories[g].clear()
             seeds = list(range(next_seed, next_seed + len(ended)))
             next_seed += len(ended)
             observations[ended] = pool.reset(
@@ -329,6 +348,12 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--updates-per-round", type=int, default=120)
     parser.add_argument("--lr", type=float, default=3e-5)
     parser.add_argument("--late-share", type=float, default=0.25)
+    parser.add_argument(
+        "--near-death-share",
+        type=float,
+        default=0.0,
+        help="share of self-play starts drawn from the near-death board ring once ready",
+    )
     parser.add_argument("--eval-every", type=int, default=5)
     parser.add_argument("--eval-seeds", type=int, default=64)
     parser.add_argument("--patience", type=int, default=4)
@@ -409,7 +434,18 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
     sp_pool = TransitionBuffer(
         args.buffer_size, online.layout.observation_size, online.layout.columns
     )
-    sampler = StartSampler(data, args.late_share, np.random.default_rng(args.seed))
+    near_death_ring = (
+        NearDeathRing(NEAR_DEATH_RING_CAPACITY, online.layout.observation_size)
+        if args.near_death_share > 0
+        else None
+    )
+    sampler = StartSampler(
+        data,
+        args.late_share,
+        np.random.default_rng(args.seed),
+        near_death_share=args.near_death_share,
+        near_death_ring=near_death_ring,
+    )
 
     eval_seeds = list(range(EVAL_FIRST_SEED, EVAL_FIRST_SEED + args.eval_seeds))
     live_view = LiveView(run_dir, args.run, patience=args.patience, eval_every=args.eval_every)
@@ -426,7 +462,8 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
         f"starting Afterstate IQL-TD: workers={workers}, games={args.games}, "
         f"search={search_tag}, n_step={args.n_step}, expectile={args.expectile}, "
         f"policy_w={args.policy_weight}, kl_w={args.kl_weight}, "
-        f"gm_transitions={gm_pool.size:,}, gm_share={args.gm_share}, lr={args.lr}, "
+        f"gm_transitions={gm_pool.size:,}, gm_share={args.gm_share}, "
+        f"late_share={args.late_share}, near_death_share={args.near_death_share}, lr={args.lr}, "
         f"eval {args.eval_seeds} games every {args.eval_every} rounds, "
         f"min gain {args.min_gain} drops, patience {args.patience}",
     )
@@ -444,6 +481,11 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
         next_seed += pool.size
         observations = pool.reset(
             list(range(pool.size)), seeds, sampler.sample(pool.size), lambda: sampler.sample(1)[0]
+        )
+        slot_histories: list[deque[np.ndarray]] | None = (
+            [deque(maxlen=NEAR_DEATH_MAX_BEFORE) for _ in range(pool.size)]
+            if near_death_ring is not None
+            else None
         )
 
         for r in range(1, args.rounds + 1):
@@ -467,6 +509,8 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 args.sample_temp,
                 next_seed,
                 rng,
+                near_death_ring=near_death_ring,
+                slot_histories=slot_histories,
             )
             stats = pending.result() if pending is not None else _empty_learner_stats()
             actor.load_state_dict(online.state_dict())
@@ -503,10 +547,11 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
             )
             dt = max(time.monotonic() - t0, 1e-4)
             med = float(np.median(ep_drops)) if ep_drops else 0.0
+            nd_tag = f", nd_ring {near_death_ring.size:,}" if near_death_ring is not None else ""
             log.info(
                 SOURCE,
                 f"round {r}/{args.rounds} ({dt:.1f}s): collected {len(sp_batch.returns_n):,} "
-                f"(buf {sp_pool.size:,}), {len(ep_drops)} games (med {med:.0f}); "
+                f"(buf {sp_pool.size:,}{nd_tag}), {len(ep_drops)} games (med {med:.0f}); "
                 f"v_loss {stats['valueLoss']:.5f}, p_loss {stats['policyLoss']:.4f}, "
                 f"td_R2 {stats['tdR2']:.3f}, v_mean {stats['vMean']:.3f}, kl {stats['klLoss']:.4f}",
             )
@@ -541,6 +586,9 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 sampler.sample(pool.size),
                 lambda: sampler.sample(1)[0],
             )
+            if slot_histories is not None:
+                for hist in slot_histories:
+                    hist.clear()
             if no_gain >= args.patience:
                 stop_reason = f"plateau ({no_gain} evals without gain)"
                 break
