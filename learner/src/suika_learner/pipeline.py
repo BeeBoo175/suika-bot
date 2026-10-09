@@ -17,7 +17,7 @@ from __future__ import annotations
 import argparse
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from suika_learner.afterstate import FINISHED_FILE
@@ -116,11 +116,26 @@ EXACT_OVERRIDES = {
 
 
 def with_overrides(arguments: tuple[str, ...], overrides: dict[str, str]) -> tuple[str, ...]:
-    """The flag/value pairs of `arguments` with the values in `overrides` replaced."""
+    """`arguments` with each flag in `overrides` given its new value, added when absent."""
     replaced = list(arguments)
     for flag, value in overrides.items():
-        replaced[replaced.index(flag) + 1] = value
+        if flag in replaced:
+            replaced[replaced.index(flag) + 1] = value
+        else:
+            replaced.extend((flag, value))
     return tuple(replaced)
+
+
+def parse_settings(settings: list[str]) -> dict[str, dict[str, str]]:
+    """Turns `stage:--flag=value` experiment settings into per-stage overrides."""
+    parsed: dict[str, dict[str, str]] = {}
+    for setting in settings:
+        stage, _, assignment = setting.partition(":")
+        flag, equals, value = assignment.partition("=")
+        if stage not in STAGE_KEYS or not flag.startswith("--") or not equals:
+            raise SystemExit(f"bad --set {setting!r}; use <{'|'.join(STAGE_KEYS)}>:--flag=value")
+        parsed.setdefault(stage, {})[flag] = value
+    return parsed
 
 
 EXACT_ARGUMENTS = (
@@ -144,15 +159,24 @@ class Stage:
         return [sys.executable, "-m", self.module, *self.arguments]
 
 
-def build_stages(name: str, seed: int) -> list[Stage]:
-    """The five stages of the run `name`; pure, so the whole recipe can be read and tested."""
+STAGE_KEYS = ("imitation", "warm", "distill", "exact")
+
+
+def build_stages(
+    name: str, seed: int, settings: dict[str, dict[str, str]] | None = None
+) -> list[Stage]:
+    """The five stages of the run `name`; pure, so the whole recipe can be read and tested.
+
+    `settings` are experiment overrides per stage key; a run that uses them is a variant, and a
+    variant is adopted only by moving its values into the constants above.
+    """
     dataset = default_dataset(DEFAULT_COLUMNS)
     imitation = MODELS_DIR / f"{name}-imitation.pt"
     warm_up_run = f"{name}-warm"
     distill_run = f"{name}-distill"
     warm_up_best = RUNS_DIR / warm_up_run / BEST_FILE
     exact_run = f"{name}-exact"
-    return [
+    stages = [
         Stage("expert data", "suika_learner.expert_data", (), dataset),
         Stage(
             "imitation",
@@ -203,6 +227,18 @@ def build_stages(name: str, seed: int) -> list[Stage]:
             RUNS_DIR / exact_run / FINISHED_FILE,
         ),
     ]
+    return apply_settings(stages, settings or {})
+
+
+def apply_settings(stages: list[Stage], settings: dict[str, dict[str, str]]) -> list[Stage]:
+    """Applies per-stage-key overrides to the four trainable stages after the expert data."""
+    updated = [stages[0]]
+    for key, stage in zip(STAGE_KEYS, stages[1:], strict=True):
+        overrides = settings.get(key)
+        if overrides:
+            stage = replace(stage, arguments=with_overrides(stage.arguments, overrides))
+        updated.append(stage)
+    return updated
 
 
 def final_model(name: str) -> Path:
@@ -233,10 +269,19 @@ def main() -> None:
         "--name", required=True, help="prefix of every file and run of this rebuild"
     )
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        metavar="STAGE:--FLAG=VALUE",
+        help="experiment override of one stage flag, repeatable (stages: "
+        + ", ".join(STAGE_KEYS)
+        + ")",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print the commands and stop")
     args = parser.parse_args()
     log = Log(RUNS_DIR / f"{args.name}-pipeline.log")
-    stages = build_stages(args.name, args.seed)
+    stages = build_stages(args.name, args.seed, parse_settings(args.set))
     run_stages(stages, log, args.dry_run)
     log.info(SOURCE, f"done: the model is {final_model(args.name)}")
 

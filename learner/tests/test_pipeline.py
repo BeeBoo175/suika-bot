@@ -6,7 +6,7 @@ import pytest
 from suika_learner import pipeline
 from suika_learner.afterstate import FINISHED_FILE
 from suika_learner.log import Log
-from suika_learner.pipeline import Stage, build_stages, final_model, run_stages
+from suika_learner.pipeline import Stage, build_stages, final_model, parse_settings, run_stages
 
 
 def value_after(arguments: tuple[str, ...], flag: str) -> str:
@@ -103,3 +103,24 @@ def test_exact_self_play_plans_from_the_exact_world_and_saves_its_last_round_wit
     assert "--exact-planning" in exact.arguments
     assert value_after(exact.arguments, "--save-every") == value_after(exact.arguments, "--rounds")
     assert int(value_after(exact.arguments, "--patience")) >= 1000
+
+
+def test_a_setting_changes_only_the_named_stage_and_flag():
+    plain = build_stages("rebuild-test", 4)
+    variant = build_stages("rebuild-test", 4, parse_settings(["distill:--n-step=120"]))
+
+    assert value_after(variant[3].arguments, "--n-step") == "120"
+    assert value_after(plain[3].arguments, "--n-step") == "30"
+    assert variant[:3] == plain[:3]
+    assert variant[4] == plain[4]
+
+
+def test_a_setting_for_a_flag_the_stage_lacks_adds_it():
+    variant = build_stages("rebuild-test", 4, parse_settings(["warm:--search-ply2-k=2"]))
+
+    assert value_after(variant[2].arguments, "--search-ply2-k") == "2"
+
+
+def test_a_malformed_setting_is_rejected():
+    with pytest.raises(SystemExit, match="bad --set"):
+        parse_settings(["distillation:--n-step=1"])
