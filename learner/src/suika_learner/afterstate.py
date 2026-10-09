@@ -354,6 +354,12 @@ def _arguments() -> argparse.Namespace:
         default=0.0,
         help="share of self-play starts drawn from the near-death board ring once ready",
     )
+    parser.add_argument(
+        "--save-every",
+        type=int,
+        default=0,
+        help="also save the weights every N rounds as ckpt-rNNNN.pt (0 = only the best)",
+    )
     parser.add_argument("--eval-every", type=int, default=5)
     parser.add_argument("--eval-seeds", type=int, default=64)
     parser.add_argument("--patience", type=int, default=4)
@@ -555,6 +561,10 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 f"v_loss {stats['valueLoss']:.5f}, p_loss {stats['policyLoss']:.4f}, "
                 f"td_R2 {stats['tdR2']:.3f}, v_mean {stats['vMean']:.3f}, kl {stats['klLoss']:.4f}",
             )
+            if args.save_every > 0 and r % args.save_every == 0:
+                # The in-run tests are too noisy to pick a winner, so keep periodic weights to judge
+                # on a large held-out set afterwards.
+                save_network(actor, run_dir / f"ckpt-r{r:04d}.pt", {"round": r})
             if r % args.eval_every != 0:
                 continue
             # The test plays the actor (the learner's weights as of this round) while the learner
