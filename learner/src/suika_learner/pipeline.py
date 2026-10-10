@@ -278,12 +278,21 @@ def main() -> None:
         + ", ".join(STAGE_KEYS)
         + ")",
     )
+    parser.add_argument(
+        "--until",
+        choices=("imitation", "warm", "distill", "exact"),
+        default="exact",
+        help="stop after this stage, for experiments that only change an earlier stage",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print the commands and stop")
     args = parser.parse_args()
     log = Log(RUNS_DIR / f"{args.name}-pipeline.log")
     stages = build_stages(args.name, args.seed, parse_settings(args.set))
-    run_stages(stages, log, args.dry_run)
-    log.info(SOURCE, f"done: the model is {final_model(args.name)}")
+    last = {"imitation": 2, "warm": 3, "distill": 4, "exact": 5}[args.until]
+    run_stages(stages[:last], log, args.dry_run)
+    log.info(
+        SOURCE, f"done after the {args.until} stage; the final model is {final_model(args.name)}"
+    )
 
 
 if __name__ == "__main__":
