@@ -1,13 +1,12 @@
 """Rebuilds the playing model from the recorded expert games, start to finish, with one command.
 
-Five stages run in order, each in its own process and each skipped when its output already exists,
+Four stages run in order, each in its own process and each skipped when its output already exists,
 so a stopped run resumes at the first missing stage:
   1. expert data: the recorded top games turned into (board, column) examples;
   2. imitation: a 256-wide network copies the experts;
   3. warm-up: afterstate TD learning with one-drop search from the imitation network;
-  4. distillation: two-drop search targets distilled into the network;
-  5. exact self-play: the same distillation with planning from the exact falling-fruit state.
-The result is the network at `.cache/runs/<name>-exact/ckpt-r0060.pt`; play it with exact planning,
+  4. distillation: two-drop search targets distilled into the network.
+The result is the network at `.cache/runs/<name>-distill/best.pt`; play it with exact planning,
 two-drop 8x4 search and risk aversion 0.3 (see the strength plan).
 Usage: cd learner; uv run suika-pipeline --name rebuild-001
 """
@@ -105,14 +104,6 @@ DISTILL_ARGUMENTS = (
     "--min-gain",
     "3",
 )
-# Exact self-play: distillation again, but searched from the exact world; a fixed number of rounds
-# with no early stop, because the noisy in-run tests would pick a lucky checkpoint.
-EXACT_ROUNDS = 60
-EXACT_OVERRIDES = {
-    "--rounds": str(EXACT_ROUNDS),
-    "--eval-every": "20",
-    "--patience": "1000",
-}
 
 
 def with_overrides(arguments: tuple[str, ...], overrides: dict[str, str]) -> tuple[str, ...]:
@@ -138,14 +129,6 @@ def parse_settings(settings: list[str]) -> dict[str, dict[str, str]]:
     return parsed
 
 
-EXACT_ARGUMENTS = (
-    *with_overrides(DISTILL_ARGUMENTS, EXACT_OVERRIDES),
-    "--exact-planning",
-    "--save-every",
-    str(EXACT_ROUNDS),
-)
-
-
 @dataclass(frozen=True)
 class Stage:
     """One process of the pipeline: its module, its arguments and the file proving it ended."""
@@ -159,13 +142,13 @@ class Stage:
         return [sys.executable, "-m", self.module, *self.arguments]
 
 
-STAGE_KEYS = ("imitation", "warm", "distill", "exact")
+STAGE_KEYS = ("imitation", "warm", "distill")
 
 
 def build_stages(
     name: str, seed: int, settings: dict[str, dict[str, str]] | None = None
 ) -> list[Stage]:
-    """The five stages of the run `name`; pure, so the whole recipe can be read and tested.
+    """The four stages of the run `name`; pure, so the whole recipe can be read and tested.
 
     `settings` are experiment overrides per stage key; a run that uses them is a variant, and a
     variant is adopted only by moving its values into the constants above.
@@ -175,7 +158,6 @@ def build_stages(
     warm_up_run = f"{name}-warm"
     distill_run = f"{name}-distill"
     warm_up_best = RUNS_DIR / warm_up_run / BEST_FILE
-    exact_run = f"{name}-exact"
     stages = [
         Stage("expert data", "suika_learner.expert_data", (), dataset),
         Stage(
@@ -212,26 +194,12 @@ def build_stages(
             ),
             RUNS_DIR / distill_run / FINISHED_FILE,
         ),
-        Stage(
-            "exact self-play",
-            "suika_learner.afterstate",
-            (
-                "--run",
-                exact_run,
-                "--init",
-                str(RUNS_DIR / distill_run / BEST_FILE),
-                "--seed",
-                str(seed),
-                *EXACT_ARGUMENTS,
-            ),
-            RUNS_DIR / exact_run / FINISHED_FILE,
-        ),
     ]
     return apply_settings(stages, settings or {})
 
 
 def apply_settings(stages: list[Stage], settings: dict[str, dict[str, str]]) -> list[Stage]:
-    """Applies per-stage-key overrides to the four trainable stages after the expert data."""
+    """Applies per-stage-key overrides to the three trainable stages after the expert data."""
     updated = [stages[0]]
     for key, stage in zip(STAGE_KEYS, stages[1:], strict=True):
         overrides = settings.get(key)
@@ -242,7 +210,7 @@ def apply_settings(stages: list[Stage], settings: dict[str, dict[str, str]]) -> 
 
 
 def final_model(name: str) -> Path:
-    return RUNS_DIR / f"{name}-exact" / f"ckpt-r{EXACT_ROUNDS:04d}.pt"
+    return RUNS_DIR / f"{name}-distill" / BEST_FILE
 
 
 def run_stages(stages: list[Stage], log: Log, dry_run: bool) -> None:
@@ -280,15 +248,15 @@ def main() -> None:
     )
     parser.add_argument(
         "--until",
-        choices=("imitation", "warm", "distill", "exact"),
-        default="exact",
+        choices=STAGE_KEYS,
+        default="distill",
         help="stop after this stage, for experiments that only change an earlier stage",
     )
     parser.add_argument("--dry-run", action="store_true", help="print the commands and stop")
     args = parser.parse_args()
     log = Log(RUNS_DIR / f"{args.name}-pipeline.log")
     stages = build_stages(args.name, args.seed, parse_settings(args.set))
-    last = {"imitation": 2, "warm": 3, "distill": 4, "exact": 5}[args.until]
+    last = {"imitation": 2, "warm": 3, "distill": 4}[args.until]
     run_stages(stages[:last], log, args.dry_run)
     log.info(
         SOURCE, f"done after the {args.until} stage; the final model is {final_model(args.name)}"
