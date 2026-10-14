@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -21,6 +22,14 @@ from suika_learner.env_pool import REPO_ROOT
 from suika_learner.expert_data import DEFAULT_COLUMNS, ExpertData, default_dataset, load, mirrored
 from suika_learner.log import Log
 from suika_learner.model import NetworkConfig, PolicyValueNet, pick_device, save_network
+from suika_learner.run_state import (
+    PAUSED_EXIT_CODE,
+    RunPausedError,
+    check_settings,
+    read_checkpoint,
+    training_settings,
+    write_checkpoint,
+)
 
 SOURCE = "imitate"
 HELD_OUT_SHARE = 0.2
@@ -131,7 +140,12 @@ def train(
     ema_decay: float = 0.0,
     warmup_epochs: int = 0,
     held_out_share: float = HELD_OUT_SHARE,
+    checkpoint_path: Path | None = None,
+    settings: dict[str, str] | None = None,
+    pause_requested: Callable[[], bool] | None = None,
 ) -> tuple[PolicyValueNet, dict]:
+    """Trains the network. With a `checkpoint_path` it saves after every epoch and resumes from
+    that file; `pause_requested` is polled after each saved epoch and stops the run when true."""
     config = config or NetworkConfig()
     torch.manual_seed(seed)
     device = pick_device()
@@ -180,7 +194,25 @@ def train(
     steps_per_epoch = max((len(train_y) + batch - 1) // batch, 1)
     warmup_steps = warmup_epochs * steps_per_epoch
     global_step = 0
-    for epoch in range(1, epochs + 1):
+    start_epoch = 1
+    saved = read_checkpoint(checkpoint_path) if checkpoint_path is not None else None
+    if saved is not None:
+        check_settings(saved["settings"], settings or {}, checkpoint_path)
+        network.load_state_dict(saved["network"])
+        optimizer.load_state_dict(saved["optimizer"])
+        scheduler.load_state_dict(saved["scheduler"])
+        if ema_network is not None:
+            ema_network.load_state_dict(saved["ema"])
+        generator.set_state(saved["generator"])
+        torch.set_rng_state(saved["torch_rng"])
+        if device.type == "cuda":
+            torch.cuda.set_rng_state(saved["cuda_rng"])
+        global_step = saved["global_step"]
+        best_loss, best_state, best_report = saved["best"]
+        report = saved["report"]
+        start_epoch = saved["epoch"] + 1
+        log.info(SOURCE, f"resumed after epoch {saved['epoch']}/{epochs}")
+    for epoch in range(start_epoch, epochs + 1):
         network.train()
         order = torch.randperm(len(train_y), device=device, generator=generator)
         loss_sum = 0.0
@@ -231,6 +263,26 @@ def train(
         else:
             report = {"trainLoss": loss_sum / len(order)}
             log.info(SOURCE, f"epoch {epoch}/{epochs}: train loss {report['trainLoss']:.3f}")
+        if checkpoint_path is not None:
+            write_checkpoint(
+                checkpoint_path,
+                {
+                    "epoch": epoch,
+                    "settings": settings or {},
+                    "network": network.state_dict(),
+                    "optimizer": optimizer.state_dict(),
+                    "scheduler": scheduler.state_dict(),
+                    "ema": ema_network.state_dict() if ema_network is not None else None,
+                    "generator": generator.get_state(),
+                    "torch_rng": torch.get_rng_state(),
+                    "cuda_rng": torch.cuda.get_rng_state() if device.type == "cuda" else None,
+                    "global_step": global_step,
+                    "best": (best_loss, best_state, best_report),
+                    "report": report,
+                },
+            )
+            if epoch < epochs and pause_requested is not None and pause_requested():
+                raise RunPausedError(f"paused after epoch {epoch}/{epochs}")
     if best_state is not None:
         network.load_state_dict(best_state)
         report = best_report
@@ -268,6 +320,11 @@ def main() -> None:
     parser.add_argument("--train-value", action="store_true")
     parser.add_argument("--value-coef", type=float, default=0.5)
     parser.add_argument("--log", type=Path, help="also append the log to this file")
+    parser.add_argument(
+        "--pause-file",
+        type=Path,
+        help="when this file exists the run saves its state after the epoch and stops",
+    )
     args = parser.parse_args()
     log = Log(args.log)
     data = load(args.dataset or default_dataset(args.columns))
@@ -282,25 +339,35 @@ def main() -> None:
         column_attn=args.column_attn,
         queue_in_encoder=args.queue_in_encoder,
     )
-    network, report = train(
-        data,
-        args.epochs,
-        args.batch,
-        args.learning_rate,
-        args.seed,
-        log,
-        config=config,
-        train_value=args.train_value,
-        value_coef=args.value_coef,
-        label_sigma=args.label_sigma,
-        quality_weight=args.quality_weight,
-        weight_decay=args.weight_decay,
-        ema_decay=args.ema_decay,
-        warmup_epochs=args.warmup_epochs,
-        held_out_share=args.held_out_share,
-    )
     output = args.output or default_model()
+    checkpoint_path = output.with_name(output.name + ".resume.pt")
+    pause_file = args.pause_file
+    try:
+        network, report = train(
+            data,
+            args.epochs,
+            args.batch,
+            args.learning_rate,
+            args.seed,
+            log,
+            config=config,
+            train_value=args.train_value,
+            value_coef=args.value_coef,
+            label_sigma=args.label_sigma,
+            quality_weight=args.quality_weight,
+            weight_decay=args.weight_decay,
+            ema_decay=args.ema_decay,
+            warmup_epochs=args.warmup_epochs,
+            held_out_share=args.held_out_share,
+            checkpoint_path=checkpoint_path,
+            settings=training_settings(vars(args)),
+            pause_requested=lambda: pause_file is not None and pause_file.exists(),
+        )
+    except RunPausedError as paused:
+        log.info(SOURCE, f"{paused}; run the same command to resume")
+        raise SystemExit(PAUSED_EXIT_CODE) from paused
     save_network(network, output, {"heldOut": report, "seed": args.seed})
+    checkpoint_path.unlink(missing_ok=True)
     log.info(SOURCE, f"saved {output}")
 
 

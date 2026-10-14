@@ -38,6 +38,12 @@ from suika_learner.play_check import describe, play
 from suika_learner.ppo import explained_variance
 from suika_learner.practice import BEST_FILE, LOG_FILE, StopRequest, summarise
 from suika_learner.rollout import RewardConfig
+from suika_learner.run_state import (
+    PAUSED_EXIT_CODE,
+    RunPersistence,
+    clear_state,
+    training_settings,
+)
 from suika_learner.search import SearchConfig, search_policy, search_policy_with_targets
 from suika_learner.starts import (
     NEAR_DEATH_MAX_BEFORE,
@@ -362,6 +368,18 @@ def _arguments() -> argparse.Namespace:
         default=0,
         help="also save the weights every N rounds as ckpt-rNNNN.pt (0 = only the best)",
     )
+    parser.add_argument(
+        "--checkpoint-every",
+        type=int,
+        default=5,
+        help="save the full run state every N rounds so a stop loses at most N rounds (0 = never)",
+    )
+    parser.add_argument(
+        "--pause-file",
+        type=Path,
+        default=None,
+        help="when this file exists the run saves its state at the end of the round and stops",
+    )
     parser.add_argument("--eval-every", type=int, default=5)
     parser.add_argument("--eval-seeds", type=int, default=64)
     parser.add_argument("--patience", type=int, default=4)
@@ -396,7 +414,8 @@ def _evaluate(
     return play(pool, policy, seeds, max_drops, Log(echo=False))
 
 
-def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
+def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
+    """Runs the training; returns True when it paused (state saved), False when it finished."""
     torch.manual_seed(args.seed)
     resources = plan_resources()
     configure_torch_runtime(resources)
@@ -412,7 +431,6 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
     # Self-play and tests run on this copy so the learner thread can update `online` meanwhile;
     # it is refreshed after every round, so self-play lags the learner by one round.
     actor = copy.deepcopy(online).to(device).eval()
-    save_network(online, run_dir / BEST_FILE, {"round": 0, "init": str(args.init)})
 
     td_cfg = TdConfig(
         learning_rate=args.lr,
@@ -447,10 +465,11 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
         if args.near_death_share > 0
         else None
     )
+    sampler_rng = np.random.default_rng(args.seed)
     sampler = StartSampler(
         data,
         args.late_share,
-        np.random.default_rng(args.seed),
+        sampler_rng,
         near_death_share=args.near_death_share,
         near_death_ring=near_death_ring,
     )
@@ -458,12 +477,29 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
     eval_seeds = list(range(EVAL_FIRST_SEED, EVAL_FIRST_SEED + args.eval_seeds))
     live_view = LiveView(run_dir, args.run, patience=args.patience, eval_every=args.eval_every)
     stop = StopRequest()
+    persistence = RunPersistence(
+        run_dir,
+        training_settings(vars(args)),
+        online,
+        target,
+        optimizer,
+        sp_pool,
+        {"rng": rng, "learner": learner_rng, "sampler": sampler_rng},
+        near_death_ring,
+    )
+    resumed = persistence.restore()
     next_seed = args.seed * 100_000 + 1
     no_gain = 0
+    best_mean = 0.0
+    first_round = 1
     stop_reason = "round limit"
+    paused = False
     run_started = time.monotonic()
     last_round = 0
     pending: Future | None = None
+
+    def counters() -> dict[str, float]:
+        return {"next_seed": next_seed, "no_gain": no_gain, "best_mean": best_mean}
 
     log.info(
         SOURCE,
@@ -480,10 +516,20 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
         EnvPool(workers, args.games, online.layout.columns, log) as pool,
         ThreadPoolExecutor(max_workers=1, thread_name_prefix="td-learner") as learner,
     ):
-        base_recs = _evaluate(pool, actor, device, search_cfg, eval_seeds, args.max_drops)
-        best_mean = float(np.mean([r.drops for r in base_recs]))
-        log.info(SOURCE, describe(f"round 0 (init {search_tag})", base_recs))
-        live_view.record_evaluation(0, summarise(base_recs, len(eval_seeds)), True, 0)
+        if resumed is not None:
+            first_round = resumed[0] + 1
+            next_seed = int(resumed[1]["next_seed"])
+            no_gain = int(resumed[1]["no_gain"])
+            best_mean = float(resumed[1]["best_mean"])
+            actor.load_state_dict(online.state_dict())
+            actor.eval()
+            log.info(SOURCE, f"resumed after round {resumed[0]}; best mean {best_mean:.1f}")
+        else:
+            save_network(online, run_dir / BEST_FILE, {"round": 0, "init": str(args.init)})
+            base_recs = _evaluate(pool, actor, device, search_cfg, eval_seeds, args.max_drops)
+            best_mean = float(np.mean([r.drops for r in base_recs]))
+            log.info(SOURCE, describe(f"round 0 (init {search_tag})", base_recs))
+            live_view.record_evaluation(0, summarise(base_recs, len(eval_seeds)), True, 0)
 
         seeds = list(range(next_seed, next_seed + pool.size))
         next_seed += pool.size
@@ -496,10 +542,13 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
             else None
         )
 
-        for r in range(1, args.rounds + 1):
+        for r in range(first_round, args.rounds + 1):
             last_round = r
-            if stop.requested:
-                stop_reason = "stop signal"
+            if stop.requested or _pause_requested(args):
+                if pending is not None:
+                    pending.result()
+                persistence.save(r - 1, counters())
+                paused = True
                 break
             t0 = time.monotonic()
             # Physics and inference for this round overlap the previous round's TD updates.
@@ -524,6 +573,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
             actor.load_state_dict(online.state_dict())
             actor.eval()
             sp_pool.add(sp_batch)
+            persistence.record_round(r, sp_batch)
             pending = learner.submit(
                 td_update_steps,
                 online,
@@ -567,54 +617,68 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 # The in-run tests are too noisy to pick a winner, so keep periodic weights to judge
                 # on a large held-out set afterwards.
                 save_network(actor, run_dir / f"ckpt-r{r:04d}.pt", {"round": r})
-            if r % args.eval_every != 0:
-                continue
-            # The test plays the actor (the learner's weights as of this round) while the learner
-            # keeps updating, and saves exactly the weights it tested.
-            recs = _evaluate(pool, actor, device, search_cfg, eval_seeds, args.max_drops)
-            mean_drops = float(np.mean([rec.drops for rec in recs]))
-            improved = mean_drops > best_mean + args.min_gain
-            if improved:
-                best_mean = mean_drops
-                no_gain = 0
-                save_network(
-                    actor,
-                    run_dir / BEST_FILE,
-                    {"round": r, "evalMean": mean_drops, "td": asdict(td_cfg)},
+            if r % args.eval_every == 0:
+                # The test plays the actor (the learner's weights as of this round) while the
+                # learner keeps updating, and saves exactly the weights it tested.
+                recs = _evaluate(pool, actor, device, search_cfg, eval_seeds, args.max_drops)
+                mean_drops = float(np.mean([rec.drops for rec in recs]))
+                improved = mean_drops > best_mean + args.min_gain
+                if improved:
+                    best_mean = mean_drops
+                    no_gain = 0
+                    save_network(
+                        actor,
+                        run_dir / BEST_FILE,
+                        {"round": r, "evalMean": mean_drops, "td": asdict(td_cfg)},
+                    )
+                else:
+                    no_gain += 1
+                live_view.record_evaluation(r, summarise(recs, len(eval_seeds)), improved, no_gain)
+                log.info(
+                    SOURCE,
+                    describe(f"round {r} ({search_tag})", recs)
+                    + ("; NEW BEST saved" if improved else f"; no gain {no_gain}/{args.patience}"),
                 )
-            else:
-                no_gain += 1
-            live_view.record_evaluation(r, summarise(recs, len(eval_seeds)), improved, no_gain)
-            log.info(
-                SOURCE,
-                describe(f"round {r} ({search_tag})", recs)
-                + ("; NEW BEST saved" if improved else f"; no gain {no_gain}/{args.patience}"),
-            )
-            seeds = list(range(next_seed, next_seed + pool.size))
-            next_seed += pool.size
-            observations = pool.reset(
-                list(range(pool.size)),
-                seeds,
-                sampler.sample(pool.size),
-                lambda: sampler.sample(1)[0],
-            )
-            if slot_histories is not None:
-                for hist in slot_histories:
-                    hist.clear()
-            if no_gain >= args.patience:
-                stop_reason = f"plateau ({no_gain} evals without gain)"
-                break
+                seeds = list(range(next_seed, next_seed + pool.size))
+                next_seed += pool.size
+                observations = pool.reset(
+                    list(range(pool.size)),
+                    seeds,
+                    sampler.sample(pool.size),
+                    lambda: sampler.sample(1)[0],
+                )
+                if slot_histories is not None:
+                    for hist in slot_histories:
+                        hist.clear()
+                if no_gain >= args.patience:
+                    stop_reason = f"plateau ({no_gain} evals without gain)"
+                    break
+            if args.checkpoint_every > 0 and r % args.checkpoint_every == 0:
+                # Joining keeps the saved networks consistent with the buffer; the future stays
+                # usable, so the next round still reads the learner's statistics from it.
+                pending.result()
+                persistence.save(r, counters())
 
         if pending is not None:
             pending.result()
 
+    if paused:
+        live_view.record_stop("paused", last_round)
+        log.info(SOURCE, f"paused before round {last_round}; run the same command to resume")
+        return True
     live_view.record_stop(stop_reason, last_round)
     log.info(
         SOURCE,
         f"stopped ({stop_reason}); best {search_tag} mean {best_mean:.1f}, "
         f"saved in {run_dir / BEST_FILE}",
     )
+    clear_state(run_dir)
     (run_dir / FINISHED_FILE).write_text(stop_reason + "\n", encoding="utf-8")
+    return False
+
+
+def _pause_requested(args: argparse.Namespace) -> bool:
+    return args.pause_file is not None and args.pause_file.exists()
 
 
 def main() -> None:
@@ -623,10 +687,12 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     log = Log(run_dir / LOG_FILE)
     try:
-        _run_afterstate(args, run_dir, log)
+        paused = _run_afterstate(args, run_dir, log)
     except BaseException:
         log.error(SOURCE, "stopped by an error:\n" + traceback.format_exc())
         raise
+    if paused:
+        raise SystemExit(PAUSED_EXIT_CODE)
 
 
 if __name__ == "__main__":

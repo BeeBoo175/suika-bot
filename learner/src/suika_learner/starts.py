@@ -57,6 +57,16 @@ class NearDeathRing:
     def sample_row(self, rng: np.random.Generator) -> np.ndarray:
         return self._rows[rng.integers(self.size)]
 
+    def snapshot(self) -> dict:
+        """The stored rows and the write position, for a run that must continue after a stop."""
+        return {"rows": self._rows[: self.size].copy(), "cursor": self._cursor}
+
+    def restore(self, snapshot: dict) -> None:
+        rows = snapshot["rows"]
+        self._rows[: len(rows)] = rows
+        self.size = len(rows)
+        self._cursor = snapshot["cursor"]
+
 
 class StartSampler:
     """Draws starts: shares from near-death ring and recorded boards, the rest empty."""
