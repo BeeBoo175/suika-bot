@@ -24,6 +24,7 @@ from suika_learner.env_pool import REPO_ROOT
 from suika_learner.expert_data import DEFAULT_COLUMNS, default_dataset
 from suika_learner.log import Log
 from suika_learner.practice import BEST_FILE
+from suika_learner.run_state import PAUSED_EXIT_CODE
 
 SOURCE = "pipeline"
 DEFAULT_SEED = 4
@@ -142,6 +143,11 @@ class Stage:
         return [sys.executable, "-m", self.module, *self.arguments]
 
 
+def pause_path(name: str) -> Path:
+    """The file whose existence asks every stage of the run `name` to save its state and stop."""
+    return RUNS_DIR / f"{name}.pause"
+
+
 STAGE_KEYS = ("imitation", "warm", "distill")
 
 
@@ -158,12 +164,13 @@ def build_stages(
     warm_up_run = f"{name}-warm"
     distill_run = f"{name}-distill"
     warm_up_best = RUNS_DIR / warm_up_run / BEST_FILE
+    pausing = ("--pause-file", str(pause_path(name)))
     stages = [
         Stage("expert data", "suika_learner.expert_data", (), dataset),
         Stage(
             "imitation",
             "suika_learner.imitation",
-            (*IMITATION_ARGUMENTS, "--seed", str(seed), "--output", str(imitation)),
+            (*IMITATION_ARGUMENTS, "--seed", str(seed), "--output", str(imitation), *pausing),
             imitation,
         ),
         Stage(
@@ -177,6 +184,7 @@ def build_stages(
                 "--seed",
                 str(seed),
                 *WARM_UP_ARGUMENTS,
+                *pausing,
             ),
             RUNS_DIR / warm_up_run / FINISHED_FILE,
         ),
@@ -191,6 +199,7 @@ def build_stages(
                 "--seed",
                 str(seed),
                 *DISTILL_ARGUMENTS,
+                *pausing,
             ),
             RUNS_DIR / distill_run / FINISHED_FILE,
         ),
@@ -213,17 +222,27 @@ def final_model(name: str) -> Path:
     return RUNS_DIR / f"{name}-distill" / BEST_FILE
 
 
-def run_stages(stages: list[Stage], log: Log, dry_run: bool) -> None:
-    """Runs each stage whose output is missing; a failing stage stops the pipeline."""
+def run_stages(stages: list[Stage], log: Log, dry_run: bool, pause_file: Path) -> None:
+    """Runs each stage whose output is missing; a failing stage stops the pipeline.
+
+    A pause asked for through `pause_file`, or a stage that saved its state and stopped, ends the
+    pipeline with the paused exit status; the same command later resumes at that stage.
+    """
     for number, stage in enumerate(stages, start=1):
         label = f"stage {number}/{len(stages)} {stage.name}"
         if stage.output.exists():
             log.info(SOURCE, f"{label}: {stage.output} exists, skipped")
             continue
+        if pause_file.exists() and not dry_run:
+            log.info(SOURCE, f"paused before {label}; run the same command to resume")
+            raise SystemExit(PAUSED_EXIT_CODE)
         log.info(SOURCE, f"{label}: {' '.join(stage.command())}")
         if dry_run:
             continue
         result = subprocess.run(stage.command(), check=False)
+        if result.returncode == PAUSED_EXIT_CODE:
+            log.info(SOURCE, f"paused during {label}; run the same command to resume")
+            raise SystemExit(PAUSED_EXIT_CODE)
         if result.returncode != 0 or not stage.output.exists():
             raise SystemExit(
                 f"{label} failed (exit {result.returncode}); fix it and rerun to resume here"
@@ -253,11 +272,23 @@ def main() -> None:
         help="stop after this stage, for experiments that only change an earlier stage",
     )
     parser.add_argument("--dry-run", action="store_true", help="print the commands and stop")
+    parser.add_argument(
+        "--pause",
+        action="store_true",
+        help="ask the running pipeline of this name to save its state and stop, then exit",
+    )
     args = parser.parse_args()
+    pause_file = pause_path(args.name)
+    if args.pause:
+        pause_file.parent.mkdir(parents=True, exist_ok=True)
+        pause_file.touch()
+        print(f"pause requested; rerun without --pause to resume ({pause_file})")
+        return
+    pause_file.unlink(missing_ok=True)
     log = Log(RUNS_DIR / f"{args.name}-pipeline.log")
     stages = build_stages(args.name, args.seed, parse_settings(args.set))
     last = {"imitation": 2, "warm": 3, "distill": 4}[args.until]
-    run_stages(stages[:last], log, args.dry_run)
+    run_stages(stages[:last], log, args.dry_run, pause_file)
     log.info(
         SOURCE, f"done after the {args.until} stage; the final model is {final_model(args.name)}"
     )

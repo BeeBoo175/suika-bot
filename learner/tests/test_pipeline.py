@@ -7,6 +7,7 @@ from suika_learner import pipeline
 from suika_learner.afterstate import FINISHED_FILE
 from suika_learner.log import Log
 from suika_learner.pipeline import Stage, build_stages, final_model, parse_settings, run_stages
+from suika_learner.run_state import PAUSED_EXIT_CODE
 
 
 def value_after(arguments: tuple[str, ...], flag: str) -> str:
@@ -51,7 +52,7 @@ def test_stages_with_an_existing_output_are_skipped(tmp_path: Path, monkeypatch)
     calls: list[list[str]] = []
     monkeypatch.setattr(pipeline.subprocess, "run", lambda command, **_: calls.append(command))
 
-    run_stages([stage], Log(echo=False), dry_run=False)
+    run_stages([stage], Log(echo=False), dry_run=False, pause_file=tmp_path / "p")
 
     assert calls == []
 
@@ -61,7 +62,7 @@ def test_a_dry_run_runs_nothing(tmp_path: Path, monkeypatch):
     calls: list[list[str]] = []
     monkeypatch.setattr(pipeline.subprocess, "run", lambda command, **_: calls.append(command))
 
-    run_stages([stage], Log(echo=False), dry_run=True)
+    run_stages([stage], Log(echo=False), dry_run=True, pause_file=tmp_path / "p")
 
     assert calls == []
 
@@ -78,7 +79,7 @@ def test_a_failing_stage_stops_the_pipeline_before_the_next_one(tmp_path: Path, 
     monkeypatch.setattr(pipeline.subprocess, "run", fail)
 
     with pytest.raises(SystemExit, match="first failed"):
-        run_stages([first, second], Log(echo=False), dry_run=False)
+        run_stages([first, second], Log(echo=False), dry_run=False, pause_file=tmp_path / "p")
 
     assert len(calls) == 1
 
@@ -92,7 +93,7 @@ def test_a_stage_that_exits_cleanly_but_leaves_no_output_is_an_error(tmp_path: P
     )
 
     with pytest.raises(SystemExit, match="imitation failed"):
-        run_stages([stage], Log(echo=False), dry_run=False)
+        run_stages([stage], Log(echo=False), dry_run=False, pause_file=tmp_path / "p")
 
 
 def test_a_setting_changes_only_the_named_stage_and_flag():
@@ -113,3 +114,46 @@ def test_a_setting_for_a_flag_the_stage_lacks_adds_it():
 def test_a_malformed_setting_is_rejected():
     with pytest.raises(SystemExit, match="bad --set"):
         parse_settings(["distillation:--n-step=1"])
+
+
+def test_a_stage_that_paused_pauses_the_pipeline_without_running_the_next_one(
+    tmp_path: Path, monkeypatch
+):
+    first = Stage("first", "suika_learner.afterstate", (), tmp_path / "first.pt")
+    second = Stage("second", "suika_learner.afterstate", (), tmp_path / "second.pt")
+    calls: list[list[str]] = []
+
+    def pause(command, **_):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, returncode=PAUSED_EXIT_CODE)
+
+    monkeypatch.setattr(pipeline.subprocess, "run", pause)
+
+    with pytest.raises(SystemExit) as paused:
+        run_stages([first, second], Log(echo=False), dry_run=False, pause_file=tmp_path / "p")
+
+    assert paused.value.code == PAUSED_EXIT_CODE
+    assert len(calls) == 1
+
+
+def test_a_pause_asked_for_between_stages_stops_before_the_next_stage(tmp_path: Path, monkeypatch):
+    stage = Stage("first", "suika_learner.afterstate", (), tmp_path / "first.pt")
+    pause_file = tmp_path / "run.pause"
+    pause_file.touch()
+    calls: list[list[str]] = []
+    monkeypatch.setattr(pipeline.subprocess, "run", lambda command, **_: calls.append(command))
+
+    with pytest.raises(SystemExit) as paused:
+        run_stages([stage], Log(echo=False), dry_run=False, pause_file=pause_file)
+
+    assert paused.value.code == PAUSED_EXIT_CODE
+    assert calls == []
+
+
+def test_every_trainable_stage_is_given_the_pause_file_of_the_run():
+    _, imitation, warm_up, distillation = build_stages("rebuild-test", 4)
+
+    for stage in (imitation, warm_up, distillation):
+        assert value_after(stage.arguments, "--pause-file") == str(
+            pipeline.pause_path("rebuild-test")
+        )
