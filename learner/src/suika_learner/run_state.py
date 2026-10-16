@@ -29,7 +29,18 @@ CHUNK_DIR = "chunks"
 CHUNK_NAME = "round-{round:05d}.npz"
 # Settings that may differ between the first run and a resume without changing what is trained.
 RESUME_SAFE_SETTINGS = frozenset(
-    {"rounds", "save_every", "workers", "checkpoint_every", "pause_file", "log"}
+    {
+        "rounds",
+        "save_every",
+        "workers",
+        "checkpoint_every",
+        "pause_file",
+        "log",
+        "gate_reference",
+        "gate_grace",
+        "gate_cap",
+        "gate_metric",
+    }
 )
 BATCH_FIELDS = ("obs", "next_obs", "returns_n", "gamma_n", "policy_targets", "has_policy_target")
 

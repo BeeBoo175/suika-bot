@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import math
 import time
 import traceback
 from collections import deque
@@ -29,6 +30,16 @@ from torch import nn
 
 from suika_learner.env_pool import REPO_ROOT, EnvPool
 from suika_learner.expert_data import DEFAULT_COLUMNS, default_dataset, load
+from suika_learner.gates import (
+    TESTS_FILE,
+    EvalRecord,
+    GatePolicy,
+    Verdict,
+    append_test,
+    decide,
+    read_tests,
+    write_verdict,
+)
 from suika_learner.hardware import configure_torch_runtime, plan_resources
 from suika_learner.imitation import default_model
 from suika_learner.live_view import WATCHED_SLOTS, LiveView
@@ -380,6 +391,18 @@ def _arguments() -> argparse.Namespace:
         default=None,
         help="when this file exists the run saves its state at the end of the round and stops",
     )
+    parser.add_argument(
+        "--gate-reference",
+        type=Path,
+        default=None,
+        help="run directory of the reference whose tests this run is compared with; the run "
+        "stops itself when it is clearly worse or, at the cap round, not clearly better",
+    )
+    parser.add_argument("--gate-grace", type=int, default=30, help="no verdict before this round")
+    parser.add_argument("--gate-cap", type=int, default=60, help="last round of the proof")
+    parser.add_argument(
+        "--gate-metric", default="drops", choices=("drops", "score", "breakthrough")
+    )
     parser.add_argument("--eval-every", type=int, default=5)
     parser.add_argument("--eval-seeds", type=int, default=64)
     parser.add_argument("--patience", type=int, default=4)
@@ -488,6 +511,13 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
         near_death_ring,
     )
     resumed = persistence.restore()
+    gate = _gate_policy(args)
+    reference_tests = read_tests(args.gate_reference) if gate is not None else []
+    if gate is not None and not reference_tests:
+        raise SystemExit(
+            f"{args.gate_reference} has no {TESTS_FILE}; rerun the reference with this version"
+        )
+    promoted = False
     next_seed = args.seed * 100_000 + 1
     no_gain = 0
     best_mean = 0.0
@@ -499,7 +529,12 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
     pending: Future | None = None
 
     def counters() -> dict[str, float]:
-        return {"next_seed": next_seed, "no_gain": no_gain, "best_mean": best_mean}
+        return {
+            "next_seed": next_seed,
+            "no_gain": no_gain,
+            "best_mean": best_mean,
+            "promoted": float(promoted),
+        }
 
     log.info(
         SOURCE,
@@ -521,6 +556,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
             next_seed = int(resumed[1]["next_seed"])
             no_gain = int(resumed[1]["no_gain"])
             best_mean = float(resumed[1]["best_mean"])
+            promoted = bool(resumed[1].get("promoted", 0.0))
             actor.load_state_dict(online.state_dict())
             actor.eval()
             log.info(SOURCE, f"resumed after round {resumed[0]}; best mean {best_mean:.1f}")
@@ -530,6 +566,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
             best_mean = float(np.mean([r.drops for r in base_recs]))
             log.info(SOURCE, describe(f"round 0 (init {search_tag})", base_recs))
             live_view.record_evaluation(0, summarise(base_recs, len(eval_seeds)), True, 0)
+            append_test(run_dir, _eval_record(0, eval_seeds, base_recs))
 
         seeds = list(range(next_seed, next_seed + pool.size))
         next_seed += pool.size
@@ -570,6 +607,9 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
                 slot_histories=slot_histories,
             )
             stats = pending.result() if pending is not None else _empty_learner_stats()
+            if pending is not None and not math.isfinite(stats["valueLoss"]):
+                stop_reason = _reject(run_dir, log, r, "non-finite training loss")
+                break
             actor.load_state_dict(online.state_dict())
             actor.eval()
             sp_pool.add(sp_batch)
@@ -621,6 +661,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
                 # The test plays the actor (the learner's weights as of this round) while the
                 # learner keeps updating, and saves exactly the weights it tested.
                 recs = _evaluate(pool, actor, device, search_cfg, eval_seeds, args.max_drops)
+                append_test(run_dir, _eval_record(r, eval_seeds, recs))
                 mean_drops = float(np.mean([rec.drops for rec in recs]))
                 improved = mean_drops > best_mean + args.min_gain
                 if improved:
@@ -650,6 +691,16 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
                 if slot_histories is not None:
                     for hist in slot_histories:
                         hist.clear()
+                if gate is not None and not promoted:
+                    verdict = decide(gate, r, read_tests(run_dir), reference_tests)
+                    log.info(SOURCE, f"gate at round {r}: {verdict.action}, {verdict.reason}")
+                    promoted = verdict.action == "promote"
+                    if verdict.stops:
+                        write_verdict(run_dir, verdict)
+                        stop_reason = f"gate {verdict.action}: {verdict.reason}"
+                        break
+                    if promoted:
+                        write_verdict(run_dir, verdict)
                 if no_gain >= args.patience:
                     stop_reason = f"plateau ({no_gain} evals without gain)"
                     break
@@ -675,6 +726,28 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
     clear_state(run_dir)
     (run_dir / FINISHED_FILE).write_text(stop_reason + "\n", encoding="utf-8")
     return False
+
+
+def _gate_policy(args: argparse.Namespace) -> GatePolicy | None:
+    if args.gate_reference is None:
+        return None
+    return GatePolicy(args.gate_grace, args.gate_cap, args.gate_metric)
+
+
+def _eval_record(round_number: int, seeds: list[int], records: list) -> EvalRecord:
+    return EvalRecord(
+        round_number,
+        list(seeds),
+        [float(record.drops) for record in records],
+        [float(record.score) for record in records],
+    )
+
+
+def _reject(run_dir: Path, log: Log, round_number: int, reason: str) -> str:
+    """Records that the run failed on its own evidence and returns the stop reason."""
+    log.error(SOURCE, f"round {round_number}: {reason}; stopping the run")
+    write_verdict(run_dir, Verdict("worse", reason, round_number))
+    return f"rejected: {reason}"
 
 
 def _pause_requested(args: argparse.Namespace) -> bool:
