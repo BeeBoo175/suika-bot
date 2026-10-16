@@ -157,3 +157,58 @@ def test_every_trainable_stage_is_given_the_pause_file_of_the_run():
         assert value_after(stage.arguments, "--pause-file") == str(
             pipeline.pause_path("rebuild-test")
         )
+
+
+def test_a_reference_gates_the_warm_up_and_the_distillation_against_the_same_stage_of_it():
+    _, imitation, warm_up, distillation = build_stages("rebuild-test", 4, reference="rebuild-002")
+
+    assert "--gate-reference" not in imitation.arguments
+    for stage, suffix in ((warm_up, "warm"), (distillation, "distill")):
+        assert value_after(stage.arguments, "--gate-reference").endswith(f"rebuild-002-{suffix}")
+        assert int(value_after(stage.arguments, "--gate-grace")) < int(
+            value_after(stage.arguments, "--gate-cap")
+        )
+
+
+def test_without_a_reference_no_stage_gates_itself():
+    for stage in build_stages("rebuild-test", 4):
+        assert "--gate-reference" not in stage.arguments
+
+
+def test_an_explicit_setting_wins_over_the_gate_default():
+    stages = build_stages(
+        "rebuild-test", 4, parse_settings(["distill:--gate-cap=90"]), reference="rebuild-002"
+    )
+
+    assert value_after(stages[3].arguments, "--gate-cap") == "90"
+
+
+def test_a_stage_whose_run_was_rejected_stops_the_pipeline_before_the_next_stage(
+    tmp_path: Path, monkeypatch
+):
+    run_dir = tmp_path / "variant-distill"
+    run_dir.mkdir()
+    (run_dir / "verdict.json").write_text(
+        '{"action": "noise", "reason": "not distinguishable", "round": 60}', encoding="utf-8"
+    )
+    rejected = Stage("distillation", "suika_learner.afterstate", (), run_dir / "finished.txt")
+    (run_dir / "finished.txt").write_text("gate noise", encoding="utf-8")
+    later = Stage("later", "suika_learner.afterstate", (), tmp_path / "later.txt")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(pipeline.subprocess, "run", lambda command, **_: calls.append(command))
+
+    with pytest.raises(SystemExit) as stopped:
+        run_stages([rejected, later], Log(echo=False), dry_run=False, pause_file=tmp_path / "p")
+
+    assert stopped.value.code == pipeline.REJECTED_EXIT_CODE
+    assert calls == []
+
+
+def test_a_promoted_run_is_not_a_rejection(tmp_path: Path):
+    run_dir = tmp_path / "variant-distill"
+    run_dir.mkdir()
+    (run_dir / "verdict.json").write_text(
+        '{"action": "promote", "reason": "clearly better", "round": 40}', encoding="utf-8"
+    )
+
+    assert pipeline.rejection(Stage("d", "m", (), run_dir / "finished.txt")) is None

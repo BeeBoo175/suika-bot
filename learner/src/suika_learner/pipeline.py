@@ -14,6 +14,7 @@ Usage: cd learner; uv run suika-pipeline --name rebuild-001
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 from dataclasses import dataclass, replace
@@ -22,11 +23,14 @@ from pathlib import Path
 from suika_learner.afterstate import FINISHED_FILE
 from suika_learner.env_pool import REPO_ROOT
 from suika_learner.expert_data import DEFAULT_COLUMNS, default_dataset
+from suika_learner.gates import VERDICT_FILE
 from suika_learner.log import Log
 from suika_learner.practice import BEST_FILE
 from suika_learner.run_state import PAUSED_EXIT_CODE
 
 SOURCE = "pipeline"
+# Exit status of a variant that stopped itself because it did not prove it beats its reference.
+REJECTED_EXIT_CODE = 3
 DEFAULT_SEED = 4
 RUNS_DIR = REPO_ROOT / ".cache" / "runs"
 MODELS_DIR = REPO_ROOT / ".cache" / "models"
@@ -148,11 +152,31 @@ def pause_path(name: str) -> Path:
     return RUNS_DIR / f"{name}.pause"
 
 
+# Rounds of grace and of proof per stage: a variant is judged against its reference between them.
+GATE_ROUNDS = {"warm": (15, 30), "distill": (30, 60)}
 STAGE_KEYS = ("imitation", "warm", "distill")
 
 
+def gate_settings(reference: str | None) -> dict[str, dict[str, str]]:
+    """Overrides that make the warm-up and distillation compare themselves with the stages of the
+    finished run `reference` and stop when they do not prove themselves."""
+    if reference is None:
+        return {}
+    return {
+        key: {
+            "--gate-reference": str(RUNS_DIR / f"{reference}-{key}"),
+            "--gate-grace": str(grace),
+            "--gate-cap": str(cap),
+        }
+        for key, (grace, cap) in GATE_ROUNDS.items()
+    }
+
+
 def build_stages(
-    name: str, seed: int, settings: dict[str, dict[str, str]] | None = None
+    name: str,
+    seed: int,
+    settings: dict[str, dict[str, str]] | None = None,
+    reference: str | None = None,
 ) -> list[Stage]:
     """The four stages of the run `name`; pure, so the whole recipe can be read and tested.
 
@@ -204,7 +228,10 @@ def build_stages(
             RUNS_DIR / distill_run / FINISHED_FILE,
         ),
     ]
-    return apply_settings(stages, settings or {})
+    merged = {key: dict(values) for key, values in gate_settings(reference).items()}
+    for key, values in (settings or {}).items():
+        merged.setdefault(key, {}).update(values)
+    return apply_settings(stages, merged)
 
 
 def apply_settings(stages: list[Stage], settings: dict[str, dict[str, str]]) -> list[Stage]:
@@ -222,6 +249,17 @@ def final_model(name: str) -> Path:
     return RUNS_DIR / f"{name}-distill" / BEST_FILE
 
 
+def rejection(stage: Stage) -> str | None:
+    """Why the stage's run stopped itself as unproven or failed, or None when it did not."""
+    verdict_file = stage.output.parent / VERDICT_FILE
+    if not verdict_file.exists():
+        return None
+    verdict = json.loads(verdict_file.read_text(encoding="utf-8"))
+    if verdict["action"] not in ("worse", "noise"):
+        return None
+    return f"{verdict['action']} at round {verdict['round']}: {verdict['reason']}"
+
+
 def run_stages(stages: list[Stage], log: Log, dry_run: bool, pause_file: Path) -> None:
     """Runs each stage whose output is missing; a failing stage stops the pipeline.
 
@@ -232,6 +270,7 @@ def run_stages(stages: list[Stage], log: Log, dry_run: bool, pause_file: Path) -
         label = f"stage {number}/{len(stages)} {stage.name}"
         if stage.output.exists():
             log.info(SOURCE, f"{label}: {stage.output} exists, skipped")
+            _stop_if_rejected(stage, label, log)
             continue
         if pause_file.exists() and not dry_run:
             log.info(SOURCE, f"paused before {label}; run the same command to resume")
@@ -248,6 +287,15 @@ def run_stages(stages: list[Stage], log: Log, dry_run: bool, pause_file: Path) -
                 f"{label} failed (exit {result.returncode}); fix it and rerun to resume here"
             )
         log.info(SOURCE, f"{label}: wrote {stage.output}")
+        _stop_if_rejected(stage, label, log)
+
+
+def _stop_if_rejected(stage: Stage, label: str, log: Log) -> None:
+    reason = rejection(stage)
+    if reason is None:
+        return
+    log.info(SOURCE, f"{label} rejected, nothing after it runs: {reason}")
+    raise SystemExit(REJECTED_EXIT_CODE)
 
 
 def main() -> None:
@@ -271,6 +319,11 @@ def main() -> None:
         default="distill",
         help="stop after this stage, for experiments that only change an earlier stage",
     )
+    parser.add_argument(
+        "--reference",
+        help="name of a finished pipeline run to prove this one against; the warm-up and "
+        "distillation stop themselves when clearly worse or not clearly better by the cap round",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print the commands and stop")
     parser.add_argument(
         "--pause",
@@ -286,7 +339,7 @@ def main() -> None:
         return
     pause_file.unlink(missing_ok=True)
     log = Log(RUNS_DIR / f"{args.name}-pipeline.log")
-    stages = build_stages(args.name, args.seed, parse_settings(args.set))
+    stages = build_stages(args.name, args.seed, parse_settings(args.set), args.reference)
     last = {"imitation": 2, "warm": 3, "distill": 4}[args.until]
     run_stages(stages[:last], log, args.dry_run, pause_file)
     log.info(
