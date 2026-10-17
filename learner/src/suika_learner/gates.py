@@ -92,6 +92,16 @@ def metric_values(record: EvalRecord, metric: str) -> np.ndarray:
     return (scores >= BREAKTHROUGH_SCORE).astype(np.float64)
 
 
+def consistency_value(record: EvalRecord) -> float:
+    """Mean score with every game capped at the breakthrough score.
+
+    A game that already passed the barrier adds no more than the barrier, so a few huge games cannot
+    outweigh the many that die before it; this ranks tests by how consistently games get that far.
+    """
+    scores = np.asarray(record.scores, dtype=np.float64)
+    return float(np.minimum(scores, BREAKTHROUGH_SCORE).mean())
+
+
 def paired_difference(
     variant: list[EvalRecord], reference: list[EvalRecord], metric: str, confidence: float
 ) -> tuple[float, float, float]:

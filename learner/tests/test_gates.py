@@ -7,6 +7,7 @@ from suika_learner.gates import (
     EvalRecord,
     GatePolicy,
     append_test,
+    consistency_value,
     decide,
     paired_difference,
     read_tests,
@@ -89,6 +90,14 @@ def test_the_breakthrough_metric_counts_games_past_the_score_barrier():
     difference, low, high = paired_difference(ours, theirs, "breakthrough", 0.9)
 
     assert difference == 1.0 and low == 1.0 and high == 1.0
+
+
+def test_the_consistency_value_caps_games_past_the_barrier():
+    many_just_short = record(1, BASE, np.full(len(SEEDS), 3600.0))
+    few_huge = record(1, BASE, np.where(np.arange(len(SEEDS)) < 16, 40000.0, 3000.0))
+
+    assert consistency_value(few_huge) < consistency_value(many_just_short)
+    assert consistency_value(record(1, BASE, np.full(len(SEEDS), 9000.0))) == 5500.0
 
 
 def test_tests_round_trip_through_the_file(tmp_path: Path):

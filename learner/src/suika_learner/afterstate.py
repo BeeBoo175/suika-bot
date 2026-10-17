@@ -36,6 +36,7 @@ from suika_learner.gates import (
     GatePolicy,
     Verdict,
     append_test,
+    consistency_value,
     decide,
     read_tests,
     write_verdict,
@@ -407,13 +408,16 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--gate-grace", type=int, default=30, help="no verdict before this round")
     parser.add_argument("--gate-cap", type=int, default=60, help="last round of the proof")
     parser.add_argument(
-        "--gate-metric", default="drops", choices=("drops", "score", "breakthrough")
+        "--gate-metric", default="breakthrough", choices=("drops", "score", "breakthrough")
     )
     parser.add_argument("--eval-every", type=int, default=5)
     parser.add_argument("--eval-seeds", type=int, default=64)
     parser.add_argument("--patience", type=int, default=4)
     parser.add_argument(
-        "--min-gain", type=float, default=2.0, help="drops a test must beat the best by"
+        "--min-gain",
+        type=float,
+        default=2.0,
+        help="score points (games capped at the breakthrough score) a test must beat the best by",
     )
     parser.add_argument("--max-drops", type=int, default=1000)
     parser.add_argument("--workers", type=int, default=None)
@@ -551,7 +555,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
         f"gm_transitions={gm_pool.size:,}, gm_share={args.gm_share}, "
         f"late_share={args.late_share}, near_death_share={args.near_death_share}, lr={args.lr}, "
         f"eval {args.eval_seeds} games every {args.eval_every} rounds, "
-        f"min gain {args.min_gain} drops, patience {args.patience}",
+        f"min gain {args.min_gain} points, patience {args.patience}",
     )
 
     with (
@@ -562,18 +566,19 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
             first_round = resumed[0] + 1
             next_seed = int(resumed[1]["next_seed"])
             no_gain = int(resumed[1]["no_gain"])
-            best_mean = float(resumed[1]["best_mean"])
+            best_mean = _best_value(read_tests(run_dir))
             promoted = bool(resumed[1].get("promoted", 0.0))
             actor.load_state_dict(online.state_dict())
             actor.eval()
-            log.info(SOURCE, f"resumed after round {resumed[0]}; best mean {best_mean:.1f}")
+            log.info(SOURCE, f"resumed after round {resumed[0]}; best consistency {best_mean:.1f}")
         else:
             save_network(online, run_dir / BEST_FILE, {"round": 0, "init": str(args.init)})
             base_recs = _evaluate(pool, actor, device, search_cfg, eval_seeds, args.max_drops)
-            best_mean = float(np.mean([r.drops for r in base_recs]))
+            first_test = _eval_record(0, eval_seeds, base_recs)
+            append_test(run_dir, first_test)
+            best_mean = consistency_value(first_test)
             log.info(SOURCE, describe(f"round 0 (init {search_tag})", base_recs))
             live_view.record_evaluation(0, summarise(base_recs, len(eval_seeds)), True, 0)
-            append_test(run_dir, _eval_record(0, eval_seeds, base_recs))
 
         seeds = list(range(next_seed, next_seed + pool.size))
         next_seed += pool.size
@@ -668,16 +673,17 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
                 # The test plays the actor (the learner's weights as of this round) while the
                 # learner keeps updating, and saves exactly the weights it tested.
                 recs = _evaluate(pool, actor, device, search_cfg, eval_seeds, args.max_drops)
-                append_test(run_dir, _eval_record(r, eval_seeds, recs))
-                mean_drops = float(np.mean([rec.drops for rec in recs]))
-                improved = mean_drops > best_mean + args.min_gain
+                test = _eval_record(r, eval_seeds, recs)
+                append_test(run_dir, test)
+                test_value = consistency_value(test)
+                improved = test_value > best_mean + args.min_gain
                 if improved:
-                    best_mean = mean_drops
+                    best_mean = test_value
                     no_gain = 0
                     save_network(
                         actor,
                         run_dir / BEST_FILE,
-                        {"round": r, "evalMean": mean_drops, "td": asdict(td_cfg)},
+                        {"round": r, "evalMean": float(np.mean(test.drops)), "td": asdict(td_cfg)},
                     )
                 else:
                     no_gain += 1
@@ -727,7 +733,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
     live_view.record_stop(stop_reason, last_round)
     log.info(
         SOURCE,
-        f"stopped ({stop_reason}); best {search_tag} mean {best_mean:.1f}, "
+        f"stopped ({stop_reason}); best {search_tag} consistency {best_mean:.1f}, "
         f"saved in {run_dir / BEST_FILE}",
     )
     clear_state(run_dir)
@@ -739,6 +745,11 @@ def _gate_policy(args: argparse.Namespace) -> GatePolicy | None:
     if args.gate_reference is None:
         return None
     return GatePolicy(args.gate_grace, args.gate_cap, args.gate_metric)
+
+
+def _best_value(tests: list[EvalRecord]) -> float:
+    """The best consistency value among the tests a run has made, which a resumed run must beat."""
+    return max(consistency_value(test) for test in tests)
 
 
 def _eval_record(round_number: int, seeds: list[int], records: list) -> EvalRecord:
