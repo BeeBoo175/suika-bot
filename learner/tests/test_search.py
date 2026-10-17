@@ -9,6 +9,7 @@ from suika_learner.expert_data import ObservationLayout
 from suika_learner.log import Log
 from suika_learner.model import PolicyValueNet
 from suika_learner.search import SearchConfig, _bag_expected_values, search_policy
+from suika_learner.transitions import mirrored_rows
 
 LAYOUT = ObservationLayout(
     observation_size=199, max_fruits=64, fruit_fields=3, bag_types=5, columns=8
@@ -109,3 +110,34 @@ def test_two_ply_probe_and_search_policy_are_non_destructive():
         # Game state was never mutated by either probe2 or search_policy.
         stepped = pool.step(actions)
         assert np.all(stepped.drops == 1)
+
+
+class _LeftHeavyValue:
+    """A stand-in network that likes fruit on the left: its value is the board's mean x position."""
+
+    layout = LAYOUT
+
+    def forward_value(self, rows: torch.Tensor) -> torch.Tensor:
+        slots = rows[:, : LAYOUT.max_fruits * LAYOUT.fruit_fields].reshape(
+            len(rows), LAYOUT.max_fruits, LAYOUT.fruit_fields
+        )
+        return -slots[:, :, 1].sum(dim=1)
+
+
+def test_mirror_values_give_a_board_and_its_mirror_image_the_same_value():
+    tail = LAYOUT.max_fruits * LAYOUT.fruit_fields
+    board = np.zeros((1, LAYOUT.observation_size), dtype=np.float32)
+    board[0, 0:6] = [3, 0.1, 0.2, 2, 0.15, 0.3]
+    board[0, tail + 2 : tail + 2 + LAYOUT.bag_types] = [1, 1, 0, 0, 0]
+    mirrored = mirrored_rows(board, LAYOUT.max_fruits, LAYOUT.fruit_fields)
+    cpu = torch.device("cpu")
+    network = _LeftHeavyValue()
+
+    plain = [_bag_expected_values(network, rows, cpu, use_bf16=False) for rows in (board, mirrored)]
+    symmetric = [
+        _bag_expected_values(network, rows, cpu, use_bf16=False, mirror_values=True)
+        for rows in (board, mirrored)
+    ]
+
+    assert plain[0][0] != plain[1][0]
+    np.testing.assert_allclose(symmetric[0], symmetric[1], rtol=1e-6)

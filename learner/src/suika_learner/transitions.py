@@ -223,6 +223,13 @@ def _mirror_obs_inplace(obs: np.ndarray, max_fruits: int, fruit_fields: int) -> 
     obs[:, : max_fruits * fruit_fields] = slots.reshape(-1, max_fruits * fruit_fields)
 
 
+def mirrored_rows(obs: np.ndarray, max_fruits: int, fruit_fields: int) -> np.ndarray:
+    """A copy of the observation rows flipped left to right."""
+    flipped = obs.copy()
+    _mirror_obs_inplace(flipped, max_fruits, fruit_fields)
+    return flipped
+
+
 def mirror_transitions(
     batch: TransitionBatch, max_fruits: int, fruit_fields: int, rng: np.random.Generator
 ) -> TransitionBatch:

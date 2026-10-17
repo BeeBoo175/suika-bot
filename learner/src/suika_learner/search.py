@@ -17,6 +17,7 @@ import torch
 from suika_learner.env_pool import EnvPool
 from suika_learner.model import PolicyValueNet
 from suika_learner.rollout import RewardConfig
+from suika_learner.transitions import mirrored_rows
 
 Policy = Callable[[np.ndarray], np.ndarray]
 DEAD_SCORE = -1e6
@@ -35,6 +36,9 @@ class SearchConfig:
     # Share of the worst next-fruit answer mixed into the expected value of a move, 0 for the plain
     # expectation: a move that is fine for most fruit but fatal for one is ranked lower.
     risk_aversion: float = 0.0
+    # Score each board as the mean of its value and its mirror image's: the container is symmetric,
+    # so the average cancels the network's left-right bias at twice the inference cost.
+    mirror_values: bool = False
 
 
 def _bag_expected_values(
@@ -45,6 +49,7 @@ def _bag_expected_values(
     fill_held_from_bag: bool = False,
     dead_mask: np.ndarray | None = None,
     risk_aversion: float = 0.0,
+    mirror_values: bool = False,
 ) -> np.ndarray:
     """Computes E_{fruit ~ bag}[V(s')] for [..., obs_size] without peeking at future RNG.
 
@@ -97,7 +102,17 @@ def _bag_expected_values(
             device, non_blocking=True
         )
         with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            chunks.append(network.forward_value(rows).float().cpu().numpy())
+            chunk_values = network.forward_value(rows).float()
+            if mirror_values:
+                flipped = torch.from_numpy(
+                    mirrored_rows(
+                        active_obs[start : start + VALUE_CHUNK_ROWS],
+                        layout.max_fruits,
+                        layout.fruit_fields,
+                    )
+                ).to(device, non_blocking=True)
+                chunk_values = 0.5 * (chunk_values + network.forward_value(flipped).float())
+            chunks.append(chunk_values.cpu().numpy())
     active_vals = np.concatenate(chunks)
 
     values = np.zeros(count * bag_types, dtype=np.float32)
@@ -173,6 +188,7 @@ def search_policy_with_targets(
                 use_bf16,
                 dead_mask=probed1.died,
                 risk_aversion=config.risk_aversion,
+                mirror_values=config.mirror_values,
             )
             q1 = r1 + reward.discount * expected_v + config.prior_weight * priors
             q1 = np.where(probed1.died, DEAD_SCORE + config.prior_weight * priors, q1)
@@ -196,6 +212,7 @@ def search_policy_with_targets(
                 fill_held_from_bag=True,
                 dead_mask=dead_branch,
                 risk_aversion=config.risk_aversion,
+                mirror_values=config.mirror_values,
             )
             r2 = _step_reward(probed2.score_gain, probed2.fruit_count, reward)
             q2 = (

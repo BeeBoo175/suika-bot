@@ -72,6 +72,11 @@ def main() -> None:
     parser.add_argument("--top-k", type=int, default=8)
     parser.add_argument("--ply2-k", type=int, default=4)
     parser.add_argument("--risk", type=float, default=0.3)
+    parser.add_argument(
+        "--mirror-values",
+        action="store_true",
+        help="score every board as the mean of its value and its mirror image's",
+    )
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     parser.add_argument("--no-exact-planning", action="store_true")
     args = parser.parse_args()
@@ -87,6 +92,7 @@ def main() -> None:
         ply2_top_k=args.ply2_k,
         exact_planning=not args.no_exact_planning,
         risk_aversion=args.risk,
+        mirror_values=args.mirror_values,
     )
     with EnvPool(args.workers, GAMES_PER_WORKER, network.layout.columns, log) as pool:
         policy = search_policy(pool, network, device, config)
