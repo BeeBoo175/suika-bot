@@ -10,7 +10,7 @@ clearance to the kill line, impact roll slope sin(theta), and secondary roll-poc
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import torch
@@ -21,6 +21,7 @@ from suika_learner.pairwise_encoder import PairwiseBoardEncoder
 
 # Rows of the fruit-type embeddings: every type id fits, 0 marks an empty slot.
 TYPE_SLOTS = 32
+WATERMELON_TYPE = 11
 # World units span about 0.3 across the container; this brings positions near unit range.
 POSITION_SCALE = 10.0
 
@@ -79,6 +80,9 @@ class NetworkConfig:
     dropout: float = 0.0
     column_attn: bool = False
     queue_in_encoder: bool = False
+    # Game stages the value tells apart by how many watermelons are on the board (0, 1, ...,
+    # capped at `value_stages - 1`); 1 keeps a single value head.
+    value_stages: int = 1
 
 
 class ColumnInteractionHead(nn.Module):
@@ -190,6 +194,13 @@ class PolicyValueNet(nn.Module):
                 nn.Linear(width, 1),
             )
         self.value = nn.Linear(config.hidden, 1)
+        # Each stage adds a correction to the stage before it, starting at zero, so a model that
+        # gains stages begins exactly as the single-head model it came from (weight promotion).
+        self.stage_value: nn.Linear | None = None
+        if config.value_stages > 1:
+            self.stage_value = nn.Linear(config.hidden, config.value_stages - 1)
+            nn.init.zeros_(self.stage_value.weight)
+            nn.init.zeros_(self.stage_value.bias)
 
     def _encode_board(
         self, rows: torch.Tensor
@@ -311,7 +322,7 @@ class PolicyValueNet(nn.Module):
     def forward_value(self, rows: torch.Tensor) -> torch.Tensor:
         """Value-only pass: skips the 32-column raycast and column interaction head."""
         features = self._encode_board(rows)[0]
-        return self.value(features).squeeze(-1)
+        return self._value_of(features, rows)
 
     def forward(self, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """rows [B, observation_size] -> column logits [B, columns], value [B]."""
@@ -347,7 +358,24 @@ class PolicyValueNet(nn.Module):
             matches_chain,
             present,
         )
-        return self.policy(features) + column_logits, self.value(features).squeeze(-1)
+        return self.policy(features) + column_logits, self._value_of(features, rows)
+
+    def _value_of(self, features: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+        base = self.value(features).squeeze(-1)
+        if self.stage_value is None:
+            return base
+        stage = self._stage_of(rows)
+        corrections = self.stage_value(features)
+        reached = torch.arange(1, self.config.value_stages, device=rows.device) <= stage.unsqueeze(
+            -1
+        )
+        return base + (corrections * reached).sum(dim=-1)
+
+    def _stage_of(self, rows: torch.Tensor) -> torch.Tensor:
+        layout = self.layout
+        types = rows[:, : layout.max_fruits * layout.fruit_fields : layout.fruit_fields]
+        watermelons = (types == WATERMELON_TYPE).sum(dim=1)
+        return watermelons.clamp(max=self.config.value_stages - 1)
 
     def _score_columns(
         self,
@@ -483,6 +511,16 @@ def save_network(network: PolicyValueNet, path: Path, extra: dict | None = None)
         },
         path,
     )
+
+
+def with_value_stages(network: PolicyValueNet, stages: int) -> PolicyValueNet:
+    """A copy of `network` that tells `stages` game stages apart and values boards as before."""
+    if stages <= network.config.value_stages:
+        return network
+    config = replace(network.config, value_stages=stages)
+    upgraded = PolicyValueNet(network.layout, config).to(next(network.parameters()).device)
+    upgraded.load_state_dict(network.state_dict(), strict=False)
+    return upgraded.eval()
 
 
 def load_network(path: Path, device: torch.device) -> PolicyValueNet:

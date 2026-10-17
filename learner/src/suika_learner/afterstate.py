@@ -45,7 +45,13 @@ from suika_learner.hardware import configure_torch_runtime, plan_resources
 from suika_learner.imitation import default_model
 from suika_learner.live_view import WATCHED_SLOTS, LiveView
 from suika_learner.log import Log
-from suika_learner.model import PolicyValueNet, load_network, pick_device, save_network
+from suika_learner.model import (
+    PolicyValueNet,
+    load_network,
+    pick_device,
+    save_network,
+    with_value_stages,
+)
 from suika_learner.play_check import describe, play
 from suika_learner.ppo import explained_variance
 from suika_learner.practice import BEST_FILE, LOG_FILE, StopRequest, summarise
@@ -341,6 +347,12 @@ def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--run", required=True)
     parser.add_argument("--init", type=Path, default=default_model())
+    parser.add_argument(
+        "--value-stages",
+        type=int,
+        default=1,
+        help="tell this many game stages (by watermelons on the board) apart in the value",
+    )
     parser.add_argument("--rounds", type=int, default=40)
     parser.add_argument("--steps", type=int, default=96, help="1-ply steps per game per round")
     parser.add_argument("--n-step", type=int, default=20, help="multi-step TD return horizon")
@@ -458,7 +470,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
     # numpy generators are not thread-safe, so the learner thread samples batches with its own.
     learner_rng = np.random.default_rng(args.seed + 1)
 
-    online = load_network(args.init, device)
+    online = with_value_stages(load_network(args.init, device), args.value_stages)
     target = copy.deepcopy(online).to(device).eval()
     anchor = copy.deepcopy(online).to(device).eval()
     # Self-play and tests run on this copy so the learner thread can update `online` meanwhile;

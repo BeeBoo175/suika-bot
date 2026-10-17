@@ -11,10 +11,10 @@ from __future__ import annotations
 import numpy as np
 
 from suika_learner.expert_data import ExpertData, ObservationLayout
+from suika_learner.model import WATERMELON_TYPE
 
 # Boards this many drops into a recorded game or later hold enough fruit to be worth starting from.
 MIN_START_DROP = 50
-WATERMELON_TYPE = 11
 NEAR_DEATH_MIN_BEFORE = 20
 NEAR_DEATH_MAX_BEFORE = 60
 NEAR_DEATH_MIN_READY = 2000

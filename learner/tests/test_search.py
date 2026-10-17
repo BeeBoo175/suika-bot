@@ -141,3 +141,28 @@ def test_mirror_values_give_a_board_and_its_mirror_image_the_same_value():
 
     assert plain[0][0] != plain[1][0]
     np.testing.assert_allclose(symmetric[0], symmetric[1], rtol=1e-6)
+
+
+def test_value_stages_start_as_the_single_head_and_then_diverge_by_watermelons():
+    from suika_learner.model import WATERMELON_TYPE, with_value_stages
+
+    torch.manual_seed(2)
+    single = PolicyValueNet(LAYOUT).eval()
+    staged = with_value_stages(single, 3)
+    boards = np.zeros((3, LAYOUT.observation_size), dtype=np.float32)
+    boards[:, 0:6:3] = 4
+    boards[:, 1:6:3] = 0.12
+    boards[:, 2:6:3] = 0.3
+    boards[1, 6:9] = [WATERMELON_TYPE, 0.2, 0.3]
+    boards[2, 6:9] = [WATERMELON_TYPE, 0.2, 0.3]
+    boards[2, 9:12] = [WATERMELON_TYPE, 0.1, 0.3]
+    rows = torch.from_numpy(boards)
+
+    with torch.no_grad():
+        np.testing.assert_allclose(
+            staged.forward_value(rows).numpy(), single.forward_value(rows).numpy(), atol=1e-6
+        )
+        staged.stage_value.bias.fill_(1.0)
+        shifted = staged.forward_value(rows).numpy() - single.forward_value(rows).numpy()
+
+    np.testing.assert_allclose(shifted, [0.0, 1.0, 2.0], atol=1e-5)
