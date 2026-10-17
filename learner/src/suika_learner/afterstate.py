@@ -374,6 +374,12 @@ def _arguments() -> argparse.Namespace:
         help="share of self-play starts drawn from the near-death board ring once ready",
     )
     parser.add_argument(
+        "--melon-start-share",
+        type=float,
+        default=0.0,
+        help="share of self-play starts from recorded boards that already hold one watermelon",
+    )
+    parser.add_argument(
         "--save-every",
         type=int,
         default=0,
@@ -495,6 +501,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
         sampler_rng,
         near_death_share=args.near_death_share,
         near_death_ring=near_death_ring,
+        melon_share=args.melon_start_share,
     )
 
     eval_seeds = list(range(EVAL_FIRST_SEED, EVAL_FIRST_SEED + args.eval_seeds))

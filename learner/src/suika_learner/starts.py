@@ -10,14 +10,29 @@ from __future__ import annotations
 
 import numpy as np
 
-from suika_learner.expert_data import ExpertData
+from suika_learner.expert_data import ExpertData, ObservationLayout
 
 # Boards this many drops into a recorded game or later hold enough fruit to be worth starting from.
 MIN_START_DROP = 50
+WATERMELON_TYPE = 11
 NEAR_DEATH_MIN_BEFORE = 20
 NEAR_DEATH_MAX_BEFORE = 60
 NEAR_DEATH_MIN_READY = 2000
 NEAR_DEATH_RING_CAPACITY = 20_000
+
+
+def count_watermelons(observations: np.ndarray, layout: ObservationLayout) -> np.ndarray:
+    """Counts type-11 (watermelon) fruits currently on the board for each row in `observations`."""
+    fruit_types = observations[:, 0 : layout.max_fruits * layout.fruit_fields : layout.fruit_fields]
+    return np.sum(fruit_types == WATERMELON_TYPE, axis=1, dtype=np.int64)
+
+
+def one_watermelon_rows(data: ExpertData) -> np.ndarray:
+    """Recorded boards far enough into their game that already hold exactly one watermelon."""
+    eligible = (count_watermelons(data.observations, data.layout) == 1) & (
+        data.drops >= MIN_START_DROP
+    )
+    return data.observations[eligible]
 
 
 def board_from_row(row: np.ndarray, max_fruits: int, fruit_fields: int) -> list[dict]:
@@ -79,6 +94,7 @@ class StartSampler:
         near_death_share: float = 0.0,
         near_death_ring: NearDeathRing | None = None,
         near_death_min_ready: int = NEAR_DEATH_MIN_READY,
+        melon_share: float = 0.0,
     ):
         if not 0 <= late_share <= 1:
             raise ValueError(f"late_share must lie in 0..1, not {late_share}")
@@ -87,6 +103,15 @@ class StartSampler:
                 f"late_share + near_death_share must lie in 0..1, "
                 f"got {late_share} + {near_death_share}"
             )
+        if not 0 <= melon_share <= 1 or melon_share + late_share + near_death_share > 1.0 + 1e-9:
+            raise ValueError(
+                f"the start shares must add up to at most 1, got near-death {near_death_share}, "
+                f"late {late_share}, one-watermelon {melon_share}"
+            )
+        self._melon_rows = one_watermelon_rows(data) if melon_share > 0 else None
+        if self._melon_rows is not None and len(self._melon_rows) == 0:
+            raise ValueError("no recorded board holds exactly one watermelon")
+        self._melon_share = melon_share
         self._rows = data.observations[data.drops >= MIN_START_DROP]
         if late_share > 0 and len(self._rows) == 0:
             raise ValueError(f"no recorded board is {MIN_START_DROP} drops or more into its game")
@@ -98,40 +123,39 @@ class StartSampler:
         self._rng = rng
 
     def sample(self, count: int) -> list[dict | None]:
-        starts: list[dict | None] = []
+        """One start per game: a ring board, a one-watermelon board, a late board or empty.
+
+        The shares are laid out in that order on a single roll, so a share of zero leaves the other
+        draws exactly as they were.
+        """
         ring_ready = (
             self._near_death_ring is not None
             and self._near_death_share > 0
             and self._near_death_ring.size >= self._near_death_min_ready
         )
+        ring_cutoff = self._near_death_share if ring_ready else 0.0
+        melon_cutoff = ring_cutoff + self._melon_share
+        late_cutoff = melon_cutoff + self._late_share
+        starts: list[dict | None] = []
         for _ in range(count):
             roll = self._rng.random()
-            if ring_ready and roll < self._near_death_share:
+            if roll < ring_cutoff:
                 assert self._near_death_ring is not None
-                row = self._near_death_ring.sample_row(self._rng)
-                starts.append(
-                    {
-                        "board": board_from_row(
-                            row, self._layout.max_fruits, self._layout.fruit_fields
-                        )
-                    }
-                )
-                continue
-            late_cutoff = (
-                self._near_death_share + self._late_share if ring_ready else self._late_share
-            )
-            if roll < late_cutoff:
-                row = self._rows[self._rng.integers(len(self._rows))]
-                starts.append(
-                    {
-                        "board": board_from_row(
-                            row, self._layout.max_fruits, self._layout.fruit_fields
-                        )
-                    }
-                )
-                continue
-            starts.append(None)
+                starts.append(self._start_from(self._near_death_ring.sample_row(self._rng)))
+            elif roll < melon_cutoff:
+                assert self._melon_rows is not None
+                starts.append(self._start_from(self._melon_rows[self._draw(len(self._melon_rows))]))
+            elif roll < late_cutoff:
+                starts.append(self._start_from(self._rows[self._draw(len(self._rows))]))
+            else:
+                starts.append(None)
         return starts
+
+    def _draw(self, size: int) -> int:
+        return int(self._rng.integers(size))
+
+    def _start_from(self, row: np.ndarray) -> dict:
+        return {"board": board_from_row(row, self._layout.max_fruits, self._layout.fruit_fields)}
 
 
 def fixed_late_starts(data: ExpertData, count: int, seed: int) -> list[dict]:

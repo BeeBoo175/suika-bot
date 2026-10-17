@@ -21,7 +21,7 @@ import numpy as np
 import torch
 
 from suika_learner.env_pool import EnvPool
-from suika_learner.expert_data import DEFAULT_COLUMNS, ObservationLayout, default_dataset, load
+from suika_learner.expert_data import DEFAULT_COLUMNS, default_dataset, load
 from suika_learner.imitation import default_model
 from suika_learner.log import Log
 from suika_learner.model import (
@@ -32,14 +32,13 @@ from suika_learner.model import (
     pick_device,
 )
 from suika_learner.search import SearchConfig, search_policy
-from suika_learner.starts import fixed_late_starts
+from suika_learner.starts import count_watermelons, fixed_late_starts
 
 SOURCE = "play-check"
 BOOTSTRAP_SAMPLES = 4000
 SPARE_CORES = 2
 THROWAWAY_SEED = -1
 LATE_START_SEED = 7
-WATERMELON_TYPE = 11
 SCORE_FAIL_UPPER_BOUND = 100.0
 Policy = Callable[[np.ndarray], np.ndarray]
 
@@ -51,12 +50,6 @@ class GameRecord:
     score: float
     capped: bool
     watermelons: int = 0
-
-
-def count_watermelons(observations: np.ndarray, layout: ObservationLayout) -> np.ndarray:
-    """Counts type-11 (watermelon) fruits currently on the board for each row in `observations`."""
-    fruit_types = observations[:, 0 : layout.max_fruits * layout.fruit_fields : layout.fruit_fields]
-    return np.sum(fruit_types == WATERMELON_TYPE, axis=1, dtype=np.int64)
 
 
 def play(

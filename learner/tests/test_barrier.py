@@ -3,8 +3,8 @@ import pytest
 
 from suika_learner.barrier import one_watermelon_starts, second_watermelon_rate, write_records
 from suika_learner.expert_data import ExpertData, ObservationLayout
-from suika_learner.play_check import WATERMELON_TYPE, GameRecord
-from suika_learner.starts import MIN_START_DROP
+from suika_learner.play_check import GameRecord
+from suika_learner.starts import MIN_START_DROP, WATERMELON_TYPE, StartSampler
 
 LAYOUT = ObservationLayout(
     observation_size=199, max_fruits=64, fruit_fields=3, bag_types=5, columns=8
@@ -85,3 +85,47 @@ def test_records_are_written_one_json_line_per_game(tmp_path):
     assert output.read_text(encoding="utf-8") == (
         '{"seed": 7, "drops": 120, "score": 4500.0, "died": true, "watermelons": 1}\n'
     )
+
+
+def mixed_boards() -> ExpertData:
+    """Late boards with 0, 1 and 2 watermelons, so a one-watermelon draw is recognisable."""
+    return boards_with_watermelons([0, 1, 2] * 10, MIN_START_DROP)
+
+
+def test_the_one_watermelon_share_draws_only_one_watermelon_boards():
+    sampler = StartSampler(mixed_boards(), 0.0, np.random.default_rng(1), melon_share=1.0)
+
+    starts = sampler.sample(40)
+
+    assert all(start is not None and melons_in(start) == 1 for start in starts)
+
+
+def test_the_shares_split_the_starts_between_the_kinds():
+    sampler = StartSampler(mixed_boards(), 0.25, np.random.default_rng(2), melon_share=0.25)
+
+    starts = sampler.sample(4000)
+
+    empty = sum(start is None for start in starts) / len(starts)
+    one_melon = sum(start is not None and melons_in(start) == 1 for start in starts) / len(starts)
+    assert 0.45 < empty < 0.55
+    assert one_melon > 0.25
+
+
+def test_a_zero_one_watermelon_share_leaves_the_other_draws_unchanged():
+    data = mixed_boards()
+    plain = StartSampler(data, 0.5, np.random.default_rng(3)).sample(50)
+    with_share_zero = StartSampler(data, 0.5, np.random.default_rng(3), melon_share=0.0).sample(50)
+
+    assert plain == with_share_zero
+
+
+def test_shares_that_add_up_to_more_than_one_are_rejected():
+    with pytest.raises(ValueError, match="at most 1"):
+        StartSampler(mixed_boards(), 0.6, np.random.default_rng(1), melon_share=0.6)
+
+
+def test_asking_for_one_watermelon_starts_when_none_are_recorded_is_an_error():
+    data = boards_with_watermelons([0, 2, 3], MIN_START_DROP)
+
+    with pytest.raises(ValueError, match="exactly one watermelon"):
+        StartSampler(data, 0.0, np.random.default_rng(1), melon_share=0.5)

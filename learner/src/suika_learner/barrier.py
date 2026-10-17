@@ -20,9 +20,9 @@ from suika_learner.env_pool import EnvPool
 from suika_learner.expert_data import DEFAULT_COLUMNS, ExpertData, default_dataset, load
 from suika_learner.log import Log
 from suika_learner.model import load_network, pick_device
-from suika_learner.play_check import GameRecord, count_watermelons, play
+from suika_learner.play_check import GameRecord, play
 from suika_learner.search import SearchConfig, search_policy
-from suika_learner.starts import MIN_START_DROP, board_from_row
+from suika_learner.starts import board_from_row, one_watermelon_rows
 
 SOURCE = "barrier"
 DEFAULT_STARTS = 128
@@ -35,10 +35,7 @@ GAMES_PER_WORKER = 2
 
 def one_watermelon_starts(data: ExpertData, count: int, seed: int) -> list[dict]:
     """The same `count` recorded boards every time, each holding exactly one watermelon."""
-    eligible = (count_watermelons(data.observations, data.layout) == 1) & (
-        data.drops >= MIN_START_DROP
-    )
-    rows = data.observations[eligible]
+    rows = one_watermelon_rows(data)
     if len(rows) < count:
         raise ValueError(f"only {len(rows)} recorded boards hold one watermelon, need {count}")
     picked = np.random.default_rng(seed).choice(len(rows), size=count, replace=False)
