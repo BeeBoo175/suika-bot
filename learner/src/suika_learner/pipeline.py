@@ -159,12 +159,15 @@ STAGE_KEYS = ("imitation", "warm", "distill")
 
 def gate_settings(reference: str | None) -> dict[str, dict[str, str]]:
     """Overrides that make the warm-up and distillation compare themselves with the stages of the
-    finished run `reference` and stop when they do not prove themselves."""
+    finished run `reference` (several, comma-separated, are averaged) and stop when they do not
+    prove themselves."""
     if reference is None:
         return {}
     return {
         key: {
-            "--gate-reference": str(RUNS_DIR / f"{reference}-{key}"),
+            "--gate-reference": ",".join(
+                str(RUNS_DIR / f"{name}-{key}") for name in reference.split(",")
+            ),
             "--gate-grace": str(grace),
             "--gate-cap": str(cap),
         }

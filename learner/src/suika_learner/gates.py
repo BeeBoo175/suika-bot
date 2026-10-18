@@ -103,15 +103,21 @@ def consistency_value(record: EvalRecord) -> float:
 
 
 def paired_difference(
-    variant: list[EvalRecord], reference: list[EvalRecord], metric: str, confidence: float
+    variant: list[EvalRecord],
+    reference: list[list[EvalRecord]],
+    metric: str,
+    confidence: float,
 ) -> tuple[float, float, float]:
     """Mean difference (variant minus reference) per seed over the paired tests, with its interval.
 
-    Each seed's difference is averaged over the tests, then the seeds are bootstrapped.
+    Each test is compared with the mean of the reference runs' tests at that round, so several
+    reference runs average out the luck of any one training seed. Each seed's difference is
+    averaged over the tests, then the seeds are bootstrapped.
     """
     per_test = [
-        metric_values(ours, metric) - metric_values(theirs, metric)
-        for ours, theirs in zip(variant, reference, strict=True)
+        metric_values(ours, metric)
+        - np.mean([metric_values(theirs, metric) for theirs in group], axis=0)
+        for ours, group in zip(variant, reference, strict=True)
     ]
     per_seed = np.mean(per_test, axis=0)
     generator = np.random.default_rng(BOOTSTRAP_SEED)
@@ -123,30 +129,33 @@ def paired_difference(
 
 
 def paired_tests(
-    variant: list[EvalRecord], reference: list[EvalRecord]
-) -> tuple[list[EvalRecord], list[EvalRecord]]:
-    """The tests both runs made at the same round on the same seeds, oldest first."""
-    by_round = {record.round: record for record in reference}
+    variant: list[EvalRecord], references: list[list[EvalRecord]]
+) -> tuple[list[EvalRecord], list[list[EvalRecord]]]:
+    """The variant's tests that every reference run also made at the same round on the same seeds.
+
+    Returns them oldest first, each with the matching test of every reference run.
+    """
+    by_round = [{record.round: record for record in reference} for reference in references]
     ours: list[EvalRecord] = []
-    theirs: list[EvalRecord] = []
+    groups: list[list[EvalRecord]] = []
     for record in variant:
-        match = by_round.get(record.round)
-        if match is not None and match.seeds == record.seeds:
+        matches = [rounds.get(record.round) for rounds in by_round]
+        if all(match is not None and match.seeds == record.seeds for match in matches):
             ours.append(record)
-            theirs.append(match)
-    return ours, theirs
+            groups.append([match for match in matches if match is not None])
+    return ours, groups
 
 
 def decide(
     policy: GatePolicy,
     round_number: int,
     variant: list[EvalRecord],
-    reference: list[EvalRecord],
+    references: list[list[EvalRecord]],
 ) -> Verdict:
     """The gate's decision after the test of `round_number`."""
     if round_number < policy.grace_round:
         return Verdict("continue", "inside the grace period", round_number)
-    ours, theirs = paired_tests(variant, reference)
+    ours, theirs = paired_tests(variant, references)
     ours, theirs = ours[-policy.window :], theirs[-policy.window :]
     if len(ours) < policy.window:
         return Verdict("continue", "too few paired tests to judge", round_number)

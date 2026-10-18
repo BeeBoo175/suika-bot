@@ -482,10 +482,10 @@ def _arguments() -> argparse.Namespace:
     )
     parser.add_argument(
         "--gate-reference",
-        type=Path,
         default=None,
-        help="run directory of the reference whose tests this run is compared with; the run "
-        "stops itself when it is clearly worse or, at the cap round, not clearly better",
+        help="comma-separated run directories of the references whose mean tests this run is "
+        "compared with; the run stops itself when it is clearly worse or, at the cap round, not "
+        "clearly better",
     )
     parser.add_argument("--gate-grace", type=int, default=30, help="no verdict before this round")
     parser.add_argument("--gate-cap", type=int, default=60, help="last round of the proof")
@@ -624,11 +624,16 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
     )
     resumed = persistence.restore()
     gate = _gate_policy(args)
-    reference_tests = read_tests(args.gate_reference) if gate is not None else []
-    if gate is not None and not reference_tests:
-        raise SystemExit(
-            f"{args.gate_reference} has no {TESTS_FILE}; rerun the reference with this version"
-        )
+    reference_tests = (
+        [read_tests(directory) for directory in _reference_directories(args)]
+        if gate is not None
+        else []
+    )
+    for directory, tests in zip(_reference_directories(args), reference_tests, strict=True):
+        if not tests:
+            raise SystemExit(
+                f"{directory} has no {TESTS_FILE}; rerun the reference with this version"
+            )
     promoted = False
     next_seed = args.seed * 100_000 + 1
     no_gain = 0
@@ -842,6 +847,12 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
     clear_state(run_dir)
     (run_dir / FINISHED_FILE).write_text(stop_reason + "\n", encoding="utf-8")
     return False
+
+
+def _reference_directories(args: argparse.Namespace) -> list[Path]:
+    if args.gate_reference is None:
+        return []
+    return [Path(name) for name in args.gate_reference.split(",")]
 
 
 def _gate_policy(args: argparse.Namespace) -> GatePolicy | None:
