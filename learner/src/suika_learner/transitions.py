@@ -4,12 +4,12 @@ from self-play segments, storing them in a ring buffer, and mirroring them left 
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 from suika_learner.expert_data import ExpertData
-from suika_learner.model import LEFT_WALL_INNER_X, RIGHT_WALL_INNER_X
+from suika_learner.model import LEFT_WALL_INNER_X, RIGHT_WALL_INNER_X, WATERMELON_TYPE
 from suika_learner.rollout import RewardConfig
 
 MIRROR_AXIS_X = 0.5 * (LEFT_WALL_INNER_X + RIGHT_WALL_INNER_X)
@@ -34,6 +34,8 @@ class TransitionBatch:
     gamma_n: np.ndarray  # [N] float32 (0.0 if terminal within n steps, else discount**k)
     policy_targets: np.ndarray | None = None  # [N, columns] float32 search targets
     has_policy_target: np.ndarray | None = None  # [N] bool mask (True on self-play rows)
+    # [N] float32: 1 when a watermelon forms within the next drops, 0 when it does not, -1 unknown.
+    melon_soon: np.ndarray | None = None
 
 
 def _board_score_potential(obs: np.ndarray, max_fruits: int, fruit_fields: int) -> np.ndarray:
@@ -45,6 +47,51 @@ def _board_score_potential(obs: np.ndarray, max_fruits: int, fruit_fields: int) 
 def _board_fruit_counts(obs: np.ndarray, max_fruits: int, fruit_fields: int) -> np.ndarray:
     slots = obs[:, : max_fruits * fruit_fields].reshape(-1, max_fruits, fruit_fields)
     return (slots[:, :, 0] > 0).sum(axis=1)
+
+
+def _watermelon_counts(obs: np.ndarray, max_fruits: int, fruit_fields: int) -> np.ndarray:
+    slots = obs[:, : max_fruits * fruit_fields].reshape(-1, max_fruits, fruit_fields)
+    return (slots[:, :, 0] == WATERMELON_TYPE).sum(axis=1)
+
+
+def melon_labels(
+    obs_seq: np.ndarray,
+    next_obs_seq: np.ndarray,
+    died_seq: np.ndarray,
+    horizon: int,
+    max_fruits: int,
+    fruit_fields: int,
+) -> np.ndarray:
+    """Whether a watermelon forms within `horizon` drops of each step of one episode segment.
+
+    A step whose window runs past the segment's end without a watermelon or a death is unknown
+    (-1), because what came after was not recorded.
+    """
+    length = len(died_seq)
+    formed = _watermelon_counts(next_obs_seq, max_fruits, fruit_fields) > _watermelon_counts(
+        obs_seq, max_fruits, fruit_fields
+    )
+    labels = np.full(length, -1.0, dtype=np.float32)
+    for t in range(length):
+        window = slice(t, t + horizon)
+        if formed[window].any():
+            labels[t] = 1.0
+        elif t + horizon <= length or died_seq[window].any():
+            labels[t] = 0.0
+    return labels
+
+
+def with_melon_labels(
+    batch: TransitionBatch,
+    next_obs_seq: np.ndarray,
+    died_seq: np.ndarray,
+    horizon: int,
+    max_fruits: int,
+    fruit_fields: int,
+) -> TransitionBatch:
+    """The episode's transitions with their watermelon-soon labels attached."""
+    labels = melon_labels(batch.obs, next_obs_seq, died_seq, horizon, max_fruits, fruit_fields)
+    return replace(batch, melon_soon=labels)
 
 
 def build_nstep_episode(
@@ -81,7 +128,10 @@ def build_nstep_episode(
 
 
 def extract_grandmaster_transitions(
-    data: ExpertData, reward: RewardConfig | None = None, n_step: int = 20
+    data: ExpertData,
+    reward: RewardConfig | None = None,
+    n_step: int = 20,
+    melon_horizon: int = 0,
 ) -> TransitionBatch:
     """Builds exact n-step transitions with merge-score rewards from recorded expert games."""
     reward = reward or RewardConfig()
@@ -114,8 +164,11 @@ def extract_grandmaster_transitions(
     # Split into contiguous game segments and compute exact n-step returns per game.
     boundaries = np.flatnonzero(~same_next) + 1
     starts = np.concatenate([[0], boundaries[:-1]])
-    parts = [
-        build_nstep_episode(
+    parts = []
+    for s, e in zip(starts.tolist(), boundaries.tolist(), strict=True):
+        if e <= s:
+            continue
+        part = build_nstep_episode(
             data.observations[s:e],
             next_obs[s:e],
             step_rewards[s:e],
@@ -123,14 +176,25 @@ def extract_grandmaster_transitions(
             n_step,
             reward.discount,
         )
-        for s, e in zip(starts.tolist(), boundaries.tolist(), strict=True)
-        if e > s
-    ]
+        if melon_horizon > 0:
+            part = with_melon_labels(
+                part,
+                next_obs[s:e],
+                step_died[s:e],
+                melon_horizon,
+                layout.max_fruits,
+                layout.fruit_fields,
+            )
+        parts.append(part)
+    melon_soon = (
+        np.concatenate([p.melon_soon for p in parts], axis=0) if melon_horizon > 0 else None
+    )
     return TransitionBatch(
         obs=np.concatenate([p.obs for p in parts], axis=0),
         next_obs=np.concatenate([p.next_obs for p in parts], axis=0),
         returns_n=np.concatenate([p.returns_n for p in parts], axis=0),
         gamma_n=np.concatenate([p.gamma_n for p in parts], axis=0),
+        melon_soon=melon_soon,
     )
 
 
@@ -148,6 +212,7 @@ class TransitionBuffer:
             np.zeros((capacity, columns), dtype=np.float32) if columns > 0 else None
         )
         self.has_policy_target = np.zeros(capacity, dtype=bool) if columns > 0 else None
+        self.melon_soon = np.full(capacity, -1.0, dtype=np.float32)
         self.size = 0
         self.cursor = 0
 
@@ -167,12 +232,18 @@ class TransitionBuffer:
         if count == 0:
             return
         targets_and_mask = self._resolve_targets(batch) if self.policy_targets is not None else None
+        labels = (
+            batch.melon_soon
+            if batch.melon_soon is not None
+            else np.full(count, -1.0, dtype=np.float32)
+        )
         if count >= self.capacity:
             sl = slice(count - self.capacity, count)
             self.obs[:] = batch.obs[sl]
             self.next_obs[:] = batch.next_obs[sl]
             self.returns_n[:] = batch.returns_n[sl]
             self.gamma_n[:] = batch.gamma_n[sl]
+            self.melon_soon[:] = labels[sl]
             if targets_and_mask is not None and self.policy_targets is not None:
                 assert self.has_policy_target is not None
                 self.policy_targets[:] = targets_and_mask[0][sl]
@@ -185,6 +256,7 @@ class TransitionBuffer:
         self.next_obs[self.cursor : self.cursor + first] = batch.next_obs[:first]
         self.returns_n[self.cursor : self.cursor + first] = batch.returns_n[:first]
         self.gamma_n[self.cursor : self.cursor + first] = batch.gamma_n[:first]
+        self.melon_soon[self.cursor : self.cursor + first] = labels[:first]
         if targets_and_mask is not None and self.policy_targets is not None:
             assert self.has_policy_target is not None
             self.policy_targets[self.cursor : self.cursor + first] = targets_and_mask[0][:first]
@@ -195,6 +267,7 @@ class TransitionBuffer:
             self.next_obs[:rem] = batch.next_obs[first:]
             self.returns_n[:rem] = batch.returns_n[first:]
             self.gamma_n[:rem] = batch.gamma_n[first:]
+            self.melon_soon[:rem] = labels[first:]
             if targets_and_mask is not None and self.policy_targets is not None:
                 assert self.has_policy_target is not None
                 self.policy_targets[:rem] = targets_and_mask[0][first:]
@@ -213,6 +286,7 @@ class TransitionBuffer:
             has_policy_target=(
                 self.has_policy_target[idx] if self.has_policy_target is not None else None
             ),
+            melon_soon=self.melon_soon[idx],
         )
 
 
@@ -256,4 +330,5 @@ def mirror_transitions(
         batch.gamma_n,
         policy_targets,
         batch.has_policy_target,
+        batch.melon_soon,
     )

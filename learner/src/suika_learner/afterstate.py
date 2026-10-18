@@ -50,6 +50,7 @@ from suika_learner.model import (
     load_network,
     pick_device,
     save_network,
+    with_melon_head,
     with_value_stages,
 )
 from suika_learner.play_check import describe, play
@@ -76,6 +77,7 @@ from suika_learner.transitions import (
     build_nstep_episode,
     extract_grandmaster_transitions,
     mirror_transitions,
+    with_melon_labels,
 )
 
 SOURCE = "afterstate"
@@ -98,6 +100,21 @@ class TdConfig:
     policy_weight: float = 1.0
     max_grad_norm: float = 1.0
     reward: RewardConfig = RewardConfig()
+    melon_weight: float = 0.0
+    melon_horizon: int = 50
+
+
+def _merged_labels(parts: list[TransitionBatch]) -> np.ndarray | None:
+    if all(p.melon_soon is None for p in parts):
+        return None
+    return np.concatenate(
+        [
+            p.melon_soon
+            if p.melon_soon is not None
+            else np.full(len(p.returns_n), -1.0, dtype=np.float32)
+            for p in parts
+        ]
+    )
 
 
 def _merge_batches(parts: list[TransitionBatch], columns: int) -> TransitionBatch:
@@ -128,6 +145,7 @@ def _merge_batches(parts: list[TransitionBatch], columns: int) -> TransitionBatc
         gamma_n=np.concatenate([p.gamma_n for p in parts], axis=0),
         policy_targets=policy_targets,
         has_policy_target=has_policy_target,
+        melon_soon=_merged_labels(parts),
     )
 
 
@@ -157,7 +175,8 @@ def td_update_steps(
 
     gm_count = int(config.batch_size * config.gm_share) if gm_pool.size > 0 else 0
     sp_count = config.batch_size - gm_count
-    v_loss_sum = p_loss_sum = kl_sum = r2_sum = v_mean_sum = 0.0
+    v_loss_sum = p_loss_sum = kl_sum = r2_sum = v_mean_sum = melon_sum = 0.0
+    learn_melon = config.melon_weight > 0.0 and online.melon is not None
 
     for _ in range(config.updates_per_round):
         parts: list[TransitionBatch] = []
@@ -179,7 +198,10 @@ def td_update_steps(
         td_target = ret_t + gam_t * next_v
 
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-            logits, values = online(obs_t)
+            if learn_melon:
+                logits, values, melon_logit = online.forward_with_melon(obs_t)
+            else:
+                logits, values = online(obs_t)
         values_f = values.float()
         log_p = torch.log_softmax(logits.float(), dim=-1)
 
@@ -193,6 +215,10 @@ def td_update_steps(
                 policy_loss = per_row_ce[mask_t].mean()
         kl_loss = nn.functional.kl_div(log_p, anchor_log_p, log_target=True, reduction="batchmean")
         loss = value_loss + config.policy_weight * policy_loss + config.kl_weight * kl_loss
+        if learn_melon:
+            melon_loss = _melon_loss(melon_logit.float(), batch.melon_soon, device)
+            loss = loss + config.melon_weight * melon_loss
+            melon_sum += melon_loss.item()
 
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -217,7 +243,21 @@ def td_update_steps(
         "klLoss": kl_sum / steps,
         "tdR2": r2_sum / steps,
         "vMean": v_mean_sum / steps,
+        "melonLoss": melon_sum / steps,
     }
+
+
+def _melon_loss(
+    logit: torch.Tensor, labels: np.ndarray | None, device: torch.device
+) -> torch.Tensor:
+    """Cross-entropy of the watermelon-soon prediction over the rows whose outcome is known."""
+    if labels is None:
+        return torch.zeros((), device=device)
+    labels_t = torch.from_numpy(labels).to(device, non_blocking=True)
+    known = labels_t >= 0.0
+    if not known.any():
+        return torch.zeros((), device=device)
+    return nn.functional.binary_cross_entropy_with_logits(logit[known], labels_t[known])
 
 
 def _collect_afterstate_steps(
@@ -236,6 +276,7 @@ def _collect_afterstate_steps(
     rng: np.random.Generator,
     near_death_ring: NearDeathRing | None = None,
     slot_histories: list[deque[np.ndarray]] | None = None,
+    melon_horizon: int = 0,
 ) -> tuple[TransitionBatch, np.ndarray, int, list[int], dict]:
     choose = search_policy_with_targets(
         pool,
@@ -321,17 +362,25 @@ def _collect_afterstate_steps(
         seg_start = 0
         for t in range(steps):
             if done_hist[t, g] or t == steps - 1:
-                parts.append(
-                    build_nstep_episode(
-                        obs_hist[seg_start : t + 1, g],
-                        next_hist[seg_start : t + 1, g],
-                        rew_hist[seg_start : t + 1, g],
-                        died_hist[seg_start : t + 1, g],
-                        n_step,
-                        reward.discount,
-                        prob_hist[seg_start : t + 1, g],
-                    )
+                segment = build_nstep_episode(
+                    obs_hist[seg_start : t + 1, g],
+                    next_hist[seg_start : t + 1, g],
+                    rew_hist[seg_start : t + 1, g],
+                    died_hist[seg_start : t + 1, g],
+                    n_step,
+                    reward.discount,
+                    prob_hist[seg_start : t + 1, g],
                 )
+                if melon_horizon > 0:
+                    segment = with_melon_labels(
+                        segment,
+                        next_hist[seg_start : t + 1, g],
+                        died_hist[seg_start : t + 1, g],
+                        melon_horizon,
+                        network.layout.max_fruits,
+                        network.layout.fruit_fields,
+                    )
+                parts.append(segment)
                 seg_start = t + 1
 
     return (
@@ -352,6 +401,15 @@ def _arguments() -> argparse.Namespace:
         type=int,
         default=1,
         help="tell this many game stages (by watermelons on the board) apart in the value",
+    )
+    parser.add_argument(
+        "--melon-weight",
+        type=float,
+        default=0.0,
+        help="weight of the auxiliary loss that predicts whether a watermelon forms soon (0 = off)",
+    )
+    parser.add_argument(
+        "--melon-horizon", type=int, default=50, help="drops ahead the watermelon prediction covers"
     )
     parser.add_argument("--rounds", type=int, default=40)
     parser.add_argument("--steps", type=int, default=96, help="1-ply steps per game per round")
@@ -452,7 +510,14 @@ def _arguments() -> argparse.Namespace:
 
 def _empty_learner_stats() -> dict:
     nan = float("nan")
-    return {"valueLoss": nan, "policyLoss": nan, "klLoss": nan, "tdR2": nan, "vMean": nan}
+    return {
+        "valueLoss": nan,
+        "policyLoss": nan,
+        "klLoss": nan,
+        "tdR2": nan,
+        "vMean": nan,
+        "melonLoss": nan,
+    }
 
 
 def _search_tag(cfg: SearchConfig) -> str:
@@ -483,6 +548,8 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
     learner_rng = np.random.default_rng(args.seed + 1)
 
     online = with_value_stages(load_network(args.init, device), args.value_stages)
+    if args.melon_weight > 0:
+        online = with_melon_head(online)
     target = copy.deepcopy(online).to(device).eval()
     anchor = copy.deepcopy(online).to(device).eval()
     # Self-play and tests run on this copy so the learner thread can update `online` meanwhile;
@@ -499,6 +566,8 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
         kl_weight=args.kl_weight,
         policy_weight=args.policy_weight,
         reward=reward,
+        melon_weight=args.melon_weight,
+        melon_horizon=args.melon_horizon if args.melon_weight > 0 else 0,
     )
     search_cfg = SearchConfig(
         top_k=args.search_top_k,
@@ -512,7 +581,12 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
     )
 
     data = load(default_dataset(DEFAULT_COLUMNS))
-    gm_trans = extract_grandmaster_transitions(data, td_cfg.reward, n_step=td_cfg.n_step)
+    gm_trans = extract_grandmaster_transitions(
+        data,
+        td_cfg.reward,
+        n_step=td_cfg.n_step,
+        melon_horizon=td_cfg.melon_horizon if td_cfg.melon_weight > 0 else 0,
+    )
     gm_pool = TransitionBuffer(
         len(gm_trans.returns_n), online.layout.observation_size, online.layout.columns
     )
@@ -644,6 +718,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
                 rng,
                 near_death_ring=near_death_ring,
                 slot_histories=slot_histories,
+                melon_horizon=td_cfg.melon_horizon if td_cfg.melon_weight > 0 else 0,
             )
             stats = pending.result() if pending is not None else _empty_learner_stats()
             if pending is not None and not math.isfinite(stats["valueLoss"]):
@@ -690,7 +765,8 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
                 f"round {r}/{args.rounds} ({dt:.1f}s): collected {len(sp_batch.returns_n):,} "
                 f"(buf {sp_pool.size:,}{nd_tag}), {len(ep_drops)} games (med {med:.0f}); "
                 f"v_loss {stats['valueLoss']:.5f}, p_loss {stats['policyLoss']:.4f}, "
-                f"td_R2 {stats['tdR2']:.3f}, v_mean {stats['vMean']:.3f}, kl {stats['klLoss']:.4f}",
+                f"td_R2 {stats['tdR2']:.3f}, v_mean {stats['vMean']:.3f}, kl {stats['klLoss']:.4f}"
+                + (f", melon {stats['melonLoss']:.4f}" if args.melon_weight > 0 else ""),
             )
             if args.save_every > 0 and r % args.save_every == 0:
                 # The in-run tests are too noisy to pick a winner, so keep periodic weights to judge

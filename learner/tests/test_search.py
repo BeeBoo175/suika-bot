@@ -166,3 +166,21 @@ def test_value_stages_start_as_the_single_head_and_then_diverge_by_watermelons()
         shifted = staged.forward_value(rows).numpy() - single.forward_value(rows).numpy()
 
     np.testing.assert_allclose(shifted, [0.0, 1.0, 2.0], atol=1e-5)
+
+
+def test_melon_head_leaves_play_unchanged_and_predicts_a_logit_per_row():
+    from suika_learner.model import with_melon_head
+
+    torch.manual_seed(4)
+    plain = PolicyValueNet(LAYOUT).eval()
+    headed = with_melon_head(plain)
+    rows = torch.zeros((2, LAYOUT.observation_size))
+    rows[:, 0:3] = torch.tensor([4.0, 0.12, 0.3])
+
+    with torch.no_grad():
+        plain_logits, plain_values = plain(rows)
+        logits, values, melon = headed.forward_with_melon(rows)
+
+    np.testing.assert_allclose(logits.numpy(), plain_logits.numpy(), atol=1e-6)
+    np.testing.assert_allclose(values.numpy(), plain_values.numpy(), atol=1e-6)
+    assert melon.shape == (2,)

@@ -42,7 +42,15 @@ RESUME_SAFE_SETTINGS = frozenset(
         "gate_metric",
     }
 )
-BATCH_FIELDS = ("obs", "next_obs", "returns_n", "gamma_n", "policy_targets", "has_policy_target")
+BATCH_FIELDS = (
+    "obs",
+    "next_obs",
+    "returns_n",
+    "gamma_n",
+    "policy_targets",
+    "has_policy_target",
+    "melon_soon",
+)
 
 
 class RunPausedError(Exception):

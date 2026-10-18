@@ -83,6 +83,8 @@ class NetworkConfig:
     # Game stages the value tells apart by how many watermelons are on the board (0, 1, ...,
     # capped at `value_stages - 1`); 1 keeps a single value head.
     value_stages: int = 1
+    # An extra head, used only in training, that predicts whether a watermelon forms soon.
+    melon_head: bool = False
 
 
 class ColumnInteractionHead(nn.Module):
@@ -201,6 +203,7 @@ class PolicyValueNet(nn.Module):
             self.stage_value = nn.Linear(config.hidden, config.value_stages - 1)
             nn.init.zeros_(self.stage_value.weight)
             nn.init.zeros_(self.stage_value.bias)
+        self.melon: nn.Linear | None = nn.Linear(config.hidden, 1) if config.melon_head else None
 
     def _encode_board(
         self, rows: torch.Tensor
@@ -326,6 +329,19 @@ class PolicyValueNet(nn.Module):
 
     def forward(self, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """rows [B, observation_size] -> column logits [B, columns], value [B]."""
+        logits, values, _ = self._forward_heads(rows)
+        return logits, values
+
+    def forward_with_melon(
+        self, rows: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Like `forward`, plus the logit [B] that a watermelon forms within the next drops."""
+        if self.melon is None:
+            raise ValueError("this network has no watermelon head")
+        logits, values, features = self._forward_heads(rows)
+        return logits, values, self.melon(features).squeeze(-1)
+
+    def _forward_heads(self, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         (
             features,
             encoded_fruits,
@@ -358,7 +374,7 @@ class PolicyValueNet(nn.Module):
             matches_chain,
             present,
         )
-        return self.policy(features) + column_logits, self._value_of(features, rows)
+        return self.policy(features) + column_logits, self._value_of(features, rows), features
 
     def _value_of(self, features: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
         base = self.value(features).squeeze(-1)
@@ -519,6 +535,16 @@ def with_value_stages(network: PolicyValueNet, stages: int) -> PolicyValueNet:
         return network
     config = replace(network.config, value_stages=stages)
     upgraded = PolicyValueNet(network.layout, config).to(next(network.parameters()).device)
+    upgraded.load_state_dict(network.state_dict(), strict=False)
+    return upgraded.eval()
+
+
+def with_melon_head(network: PolicyValueNet) -> PolicyValueNet:
+    """A copy of `network` with a watermelon head added; it plays exactly as before."""
+    if network.melon is not None:
+        return network
+    upgraded = PolicyValueNet(network.layout, replace(network.config, melon_head=True))
+    upgraded = upgraded.to(next(network.parameters()).device)
     upgraded.load_state_dict(network.state_dict(), strict=False)
     return upgraded.eval()
 
