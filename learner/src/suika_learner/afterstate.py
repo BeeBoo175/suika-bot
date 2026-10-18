@@ -357,6 +357,18 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--steps", type=int, default=96, help="1-ply steps per game per round")
     parser.add_argument("--n-step", type=int, default=20, help="multi-step TD return horizon")
     parser.add_argument("--expectile", type=float, default=0.65, help="IQL upper-tail expectile")
+    parser.add_argument(
+        "--score-weight",
+        type=float,
+        default=RewardConfig.score_weight,
+        help="reward per merge point, against 1 per drop survived",
+    )
+    parser.add_argument(
+        "--clutter-penalty",
+        type=float,
+        default=RewardConfig.clutter_penalty,
+        help="reward lost per fruit above the clutter threshold, each drop",
+    )
     parser.add_argument("--search-top-k", type=int, default=10, help="ply-1 candidate columns")
     parser.add_argument(
         "--search-ply2-k",
@@ -477,6 +489,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
     # it is refreshed after every round, so self-play lags the learner by one round.
     actor = copy.deepcopy(online).to(device).eval()
 
+    reward = RewardConfig(score_weight=args.score_weight, clutter_penalty=args.clutter_penalty)
     td_cfg = TdConfig(
         learning_rate=args.lr,
         updates_per_round=args.updates_per_round,
@@ -485,11 +498,13 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
         expectile=args.expectile,
         kl_weight=args.kl_weight,
         policy_weight=args.policy_weight,
+        reward=reward,
     )
     search_cfg = SearchConfig(
         top_k=args.search_top_k,
         ply2_top_k=args.search_ply2_k,
         exact_planning=args.exact_planning,
+        reward=reward,
     )
     search_tag = _search_tag(search_cfg)
     optimizer = torch.optim.AdamW(
