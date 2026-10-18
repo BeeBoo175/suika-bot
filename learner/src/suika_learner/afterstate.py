@@ -79,6 +79,7 @@ from suika_learner.transitions import (
     mirror_transitions,
     with_melon_labels,
 )
+from suika_learner.weight_average import blend_into, scheduled_learning_rate
 
 SOURCE = "afterstate"
 # Written only when a run ends normally; `best.pt` exists from round 0 and cannot show completion.
@@ -449,6 +450,19 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--buffer-size", type=int, default=400_000)
     parser.add_argument("--updates-per-round", type=int, default=120)
     parser.add_argument("--lr", type=float, default=3e-5)
+    parser.add_argument(
+        "--lr-final-fraction",
+        type=float,
+        default=1.0,
+        help="the learning rate decays (cosine) over the rounds to this fraction of --lr",
+    )
+    parser.add_argument(
+        "--average-decay",
+        type=float,
+        default=0.0,
+        help="per-round decay of a running average of the weights that is tested and saved "
+        "instead of the live weights (0 = off)",
+    )
     parser.add_argument("--late-share", type=float, default=0.25)
     parser.add_argument(
         "--near-death-share",
@@ -505,7 +519,12 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--games", type=int, default=6)
     parser.add_argument("--seed", type=int, default=0)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if not 0.0 <= args.average_decay < 1.0:
+        parser.error("--average-decay must be in [0, 1)")
+    if not 0.0 <= args.lr_final_fraction <= 1.0:
+        parser.error("--lr-final-fraction must be in [0, 1]")
+    return args
 
 
 def _empty_learner_stats() -> dict:
@@ -555,6 +574,9 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
     # Self-play and tests run on this copy so the learner thread can update `online` meanwhile;
     # it is refreshed after every round, so self-play lags the learner by one round.
     actor = copy.deepcopy(online).to(device).eval()
+    # What the tests play and the saved files hold: the live weights, or their running average.
+    averaged = copy.deepcopy(online).to(device).eval() if args.average_decay > 0 else None
+    reported = averaged if averaged is not None else actor
 
     reward = RewardConfig(score_weight=args.score_weight, clutter_penalty=args.clutter_penalty)
     td_cfg = TdConfig(
@@ -676,10 +698,13 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
             promoted = bool(resumed[1].get("promoted", 0.0))
             actor.load_state_dict(online.state_dict())
             actor.eval()
+            if averaged is not None:
+                # The average is not part of a snapshot; it rebuilds over the next few rounds.
+                averaged.load_state_dict(online.state_dict())
             log.info(SOURCE, f"resumed after round {resumed[0]}; best consistency {best_mean:.1f}")
         else:
             save_network(online, run_dir / BEST_FILE, {"round": 0, "init": str(args.init)})
-            base_recs = _evaluate(pool, actor, device, search_cfg, eval_seeds, args.max_drops)
+            base_recs = _evaluate(pool, reported, device, search_cfg, eval_seeds, args.max_drops)
             first_test = _eval_record(0, eval_seeds, base_recs)
             append_test(run_dir, first_test)
             best_mean = consistency_value(first_test)
@@ -731,8 +756,15 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
                 break
             actor.load_state_dict(online.state_dict())
             actor.eval()
+            if averaged is not None:
+                blend_into(averaged, online, args.average_decay)
             sp_pool.add(sp_batch)
             persistence.record_round(r, sp_batch)
+            round_rate = scheduled_learning_rate(
+                td_cfg.learning_rate, args.lr_final_fraction, r, args.rounds
+            )
+            for group in optimizer.param_groups:
+                group["lr"] = round_rate
             pending = learner.submit(
                 td_update_steps,
                 online,
@@ -776,11 +808,11 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
             if args.save_every > 0 and r % args.save_every == 0:
                 # The in-run tests are too noisy to pick a winner, so keep periodic weights to judge
                 # on a large held-out set afterwards.
-                save_network(actor, run_dir / f"ckpt-r{r:04d}.pt", {"round": r})
+                save_network(reported, run_dir / f"ckpt-r{r:04d}.pt", {"round": r})
             if r % args.eval_every == 0:
                 # The test plays the actor (the learner's weights as of this round) while the
                 # learner keeps updating, and saves exactly the weights it tested.
-                recs = _evaluate(pool, actor, device, search_cfg, eval_seeds, args.max_drops)
+                recs = _evaluate(pool, reported, device, search_cfg, eval_seeds, args.max_drops)
                 test = _eval_record(r, eval_seeds, recs)
                 append_test(run_dir, test)
                 test_value = consistency_value(test)
@@ -789,7 +821,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
                     best_mean = test_value
                     no_gain = 0
                     save_network(
-                        actor,
+                        reported,
                         run_dir / BEST_FILE,
                         {"round": r, "evalMean": float(np.mean(test.drops)), "td": asdict(td_cfg)},
                     )
