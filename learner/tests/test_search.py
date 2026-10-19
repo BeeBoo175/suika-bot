@@ -1,13 +1,14 @@
 """Tests for non-destructive EnvPool probing and 1-ply Policy+Value search."""
 
 import numpy as np
+import pytest
 import torch
 
 from suika_learner import search
 from suika_learner.env_pool import EnvPool
 from suika_learner.expert_data import ObservationLayout
 from suika_learner.log import Log
-from suika_learner.model import PolicyValueNet
+from suika_learner.model import WATERMELON_TYPE, PolicyValueNet
 from suika_learner.search import SearchConfig, _bag_expected_values, search_policy
 from suika_learner.transitions import mirrored_rows
 
@@ -184,3 +185,98 @@ def test_melon_head_leaves_play_unchanged_and_predicts_a_logit_per_row():
     np.testing.assert_allclose(logits.numpy(), plain_logits.numpy(), atol=1e-6)
     np.testing.assert_allclose(values.numpy(), plain_values.numpy(), atol=1e-6)
     assert melon.shape == (2,)
+
+
+def _has_probe3() -> bool:
+    try:
+        import suika_rust_env
+    except ImportError:
+        return False
+    return hasattr(suika_rust_env.RustPool, "probe3")
+
+
+needs_probe3 = pytest.mark.skipif(
+    not _has_probe3(), reason="rebuild the Rust extension to get the 3-ply lookahead"
+)
+FRUIT_TAIL = LAYOUT.max_fruits * LAYOUT.fruit_fields
+
+
+@needs_probe3
+def test_probe3_matches_the_real_third_drop_when_the_dealt_fruit_is_known():
+    with EnvPool(workers=1, games_per_worker=2, columns=8, log=Log(echo=False)) as pool:
+        pool.reset([0, 1], [42, 43])
+        pool.set_exact_planning(True)
+        first = np.array([[2], [4]])
+        second = np.array([[[5]], [[1]]])
+        pool.probe(first)
+        pool.probe2(first, second)
+        third = np.full((2, 1, 1, LAYOUT.bag_types, 1), 3)
+        probed = pool.probe3(first, second, third, np.array([True, False]))
+
+        pool.step(np.array([2, 4]))
+        dealt = int(pool.step(np.array([5, 1])).observations[0, FRUIT_TAIL])
+        real = pool.step(np.array([3, 0])).observations[0, :FRUIT_TAIL]
+
+        simulated = probed.observations[0, 0, 0, dealt - 1, 0, :FRUIT_TAIL]
+        np.testing.assert_array_equal(simulated, real)
+        assert probed.died[1].all()
+
+
+def test_critical_boards_hold_a_watermelon_or_enough_fruit():
+    boards = np.zeros((3, LAYOUT.observation_size), dtype=np.float32)
+    boards[0, 0] = WATERMELON_TYPE
+    boards[1, 0:12:3] = 2.0
+    network = PolicyValueNet(LAYOUT)
+
+    by_watermelon = search._critical_games(boards, network, SearchConfig(deep_moves=1))
+    by_crowding = search._critical_games(
+        boards, network, SearchConfig(deep_moves=1, deep_on_watermelon=False, deep_fruit_count=4)
+    )
+
+    assert by_watermelon.tolist() == [True, False, False]
+    assert by_crowding.tolist() == [False, True, False]
+
+
+def test_each_dealt_fruit_leaves_the_bag_and_the_likeliest_one_is_next():
+    board = np.zeros((1, LAYOUT.observation_size), dtype=np.float32)
+    bag_start = FRUIT_TAIL + 2
+    board[0, bag_start : bag_start + LAYOUT.bag_types] = [0, 2, 1, 0, 0]
+    network = PolicyValueNet(LAYOUT)
+
+    variants = search._with_each_dealt_fruit(board, network)
+
+    assert variants.shape == (1, LAYOUT.bag_types, LAYOUT.observation_size)
+    assert variants[0, 1, FRUIT_TAIL] == 2
+    assert variants[0, 1, bag_start + 1] == 1
+    assert variants[0, 1, FRUIT_TAIL + 1] == 2
+    assert variants[0, 0, bag_start] == 0
+
+
+@needs_probe3
+def test_three_drop_refinement_plays_legal_moves_and_keeps_the_game_running():
+    torch.manual_seed(2)
+    network = PolicyValueNet(LAYOUT).eval()
+    config = SearchConfig(
+        top_k=4,
+        ply2_top_k=3,
+        deep_moves=2,
+        deep_ply2_k=2,
+        deep_ply3_k=2,
+        deep_fruit_count=1,
+        exact_planning=True,
+    )
+    with EnvPool(workers=1, games_per_worker=2, columns=8, log=Log(echo=False)) as pool:
+        observations = pool.reset([0, 1], [7, 8])
+        policy = search_policy(pool, network, torch.device("cpu"), config)
+        for _ in range(3):
+            actions = policy(observations)
+            assert actions.shape == (2,)
+            assert ((actions >= 0) & (actions < LAYOUT.columns)).all()
+            observations = pool.step(actions).observations
+
+
+def test_three_drop_refinement_needs_the_two_drop_search():
+    network = PolicyValueNet(LAYOUT).eval()
+    with EnvPool(workers=1, games_per_worker=1, columns=8, log=Log(echo=False)) as pool:
+        with pytest.raises(ValueError, match="two-drop"):
+            search_policy(pool, network, torch.device("cpu"), SearchConfig(deep_moves=1))

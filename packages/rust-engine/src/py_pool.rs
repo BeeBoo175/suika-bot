@@ -570,6 +570,147 @@ impl RustPool {
         }
         Ok((f32_as_pybytes(py, &obs_flat), score_gain, died, fruit_count))
     }
+
+    /// Three-drop lookahead from the first-drop cache that the preceding `probe` filled.
+    ///
+    /// The third fruit is not dealt yet, so every fruit type the bag can still deal is tried at
+    /// each third-drop column; the caller weights the types by the bag and picks the best column
+    /// per type. Results are ordered [game][ply1][ply2][type][ply3]; games that are not `active`,
+    /// dead branches and types the bag cannot deal come back as dead placeholders.
+    fn probe3<'py>(
+        &mut self,
+        py: Python<'py>,
+        col1: Vec<Vec<usize>>,
+        col2: Vec<Vec<Vec<usize>>>,
+        col3: Vec<Vec<Vec<Vec<Vec<usize>>>>>,
+        active: Vec<bool>,
+    ) -> PyResult<(Bound<'py, PyBytes>, Vec<f32>, Vec<bool>, Vec<i64>)> {
+        let n = self.envs.len();
+        if col1.len() != n || col2.len() != n || col3.len() != n || active.len() != n {
+            return Err(PyValueError::new_err("probe3 arguments must have one row per game"));
+        }
+        let k1 = col1[0].len();
+        let k2 = col2[0].first().map(|c| c.len()).unwrap_or(0);
+        let k3 = col3[0]
+            .first()
+            .and_then(|a| a.first())
+            .and_then(|a| a.first())
+            .map(|c| c.len())
+            .unwrap_or(0);
+        if k1 == 0 || k2 == 0 || k3 == 0 {
+            return Err(PyValueError::new_err("probe3 requires K1, K2 and K3 >= 1"));
+        }
+        let cols_count = self.columns;
+        let exact_planning = self.exact_planning;
+        let contexts: Vec<PlanContext> = self
+            .envs
+            .iter()
+            .map(|e| e.snapshot_context(exact_planning))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(PyValueError::new_err)?;
+        for g in 0..n {
+            if !active[g] {
+                continue;
+            }
+            for &c1 in &col1[g] {
+                if !self.envs[g].ply1_cache.contains_key(&c1) {
+                    return Err(PyValueError::new_err("probe3 needs the columns of the last probe"));
+                }
+            }
+        }
+
+        // The worlds left by the first two drops, once per branch rather than once per third drop.
+        let second_tasks: Vec<(usize, usize, usize)> = (0..n)
+            .filter(|&g| active[g])
+            .flat_map(|g| (0..k1).flat_map(move |i1| (0..k2).map(move |i2| (g, i1, i2))))
+            .collect();
+        let envs_ref = &self.envs;
+        let seconds: Vec<Option<(Vec<FruitState>, Option<ExactState>)>> = py.allow_threads(|| {
+            second_tasks
+                .par_iter()
+                .map(|&(g, i1, i2)| {
+                    let entry = envs_ref[g].ply1_cache.get(&col1[g][i1]).unwrap();
+                    if entry.dead || entry.rest.is_none() {
+                        return None;
+                    }
+                    let ctx = &contexts[g];
+                    let drop_x = sample_drop_columns(ctx.next, cols_count)[col2[g][i1][i2]];
+                    let mut sim = open_after_first_drop(entry);
+                    sim.drop_fruit(ctx.next, drop_x);
+                    step_until_calm(&mut sim, CALM_QUIET_STEPS);
+                    if sim.is_dead() {
+                        return None;
+                    }
+                    let exact = exact_planning.then(|| sim.capture());
+                    Some((at_rest(&sim.snapshot()), exact))
+                })
+                .collect()
+        });
+        let mut second_index: HashMap<(usize, usize, usize), usize> = HashMap::new();
+        for (slot, &key) in second_tasks.iter().enumerate() {
+            second_index.insert(key, slot);
+        }
+
+        let tasks: Vec<(usize, usize, usize, usize, usize)> = (0..n)
+            .flat_map(|g| {
+                (0..k1).flat_map(move |i1| {
+                    (0..k2).flat_map(move |i2| {
+                        (0..BAG_TYPES)
+                            .flat_map(move |t| (0..k3).map(move |i3| (g, i1, i2, t, i3)))
+                    })
+                })
+            })
+            .collect();
+        let results: Vec<([f32; OBSERVATION_SIZE], f32, bool, i64)> = py.allow_threads(|| {
+            tasks
+                .par_iter()
+                .map(|&(g, i1, i2, t, i3)| {
+                    let dead_branch = ([0.0f32; OBSERVATION_SIZE], 0.0, true, MAX_FRUITS as i64);
+                    if !active[g] {
+                        return dead_branch;
+                    }
+                    let bag = contexts[g].bag;
+                    let total: f32 = bag.iter().sum();
+                    if total > 0.0 && bag[t] <= 0.0 {
+                        return dead_branch;
+                    }
+                    let Some(&slot) = second_index.get(&(g, i1, i2)) else {
+                        return dead_branch;
+                    };
+                    let Some((rest, exact)) = &seconds[slot] else {
+                        return dead_branch;
+                    };
+                    let fruit = (t + 1) as u8;
+                    let mut bag_after = bag;
+                    if total > 0.0 {
+                        bag_after[t] -= 1.0;
+                    }
+                    let mut sim = match exact {
+                        Some(state) => RealGame::from_exact_state(state),
+                        None => RealGame::new(rest),
+                    };
+                    let drop_x = sample_drop_columns(fruit, cols_count)[col3[g][i1][i2][t][i3]];
+                    sim.drop_fruit(fruit, drop_x);
+                    step_until_calm(&mut sim, CALM_QUIET_STEPS);
+                    let after = sim.snapshot();
+                    let obs = encode_observation(&after, CHERRY, CHERRY, bag_after);
+                    (obs, sim.score as f32, sim.is_dead(), after.len() as i64)
+                })
+                .collect()
+        });
+
+        let mut obs_flat = Vec::with_capacity(results.len() * OBSERVATION_SIZE);
+        let mut score_gain = Vec::with_capacity(results.len());
+        let mut died = Vec::with_capacity(results.len());
+        let mut fruit_count = Vec::with_capacity(results.len());
+        for (obs, gain, dead, fc) in results {
+            obs_flat.extend_from_slice(&obs);
+            score_gain.push(gain);
+            died.push(dead);
+            fruit_count.push(fc);
+        }
+        Ok((f32_as_pybytes(py, &obs_flat), score_gain, died, fruit_count))
+    }
 }
 
 #[pymodule]

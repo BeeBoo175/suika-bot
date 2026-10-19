@@ -14,8 +14,8 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from suika_learner.env_pool import EnvPool
-from suika_learner.model import PolicyValueNet
+from suika_learner.env_pool import EnvPool, Probe2Batch
+from suika_learner.model import WATERMELON_TYPE, PolicyValueNet
 from suika_learner.rollout import RewardConfig
 from suika_learner.transitions import mirrored_rows
 
@@ -39,6 +39,15 @@ class SearchConfig:
     # Score each board as the mean of its value and its mirror image's: the container is symmetric,
     # so the average cancels the network's left-right bias at twice the inference cost.
     mirror_values: bool = False
+    # Three-drop refinement on critical boards (needs `ply2_top_k` > 0): the best `deep_moves` first
+    # drops by two-drop value are re-ranked with their best `deep_ply2_k` second drops and
+    # `deep_ply3_k` third-drop columns per possible third fruit. A board is critical when it holds
+    # a watermelon (the second one is what the game is stuck on) or `deep_fruit_count` fruits.
+    deep_moves: int = 0
+    deep_ply2_k: int = 3
+    deep_ply3_k: int = 3
+    deep_on_watermelon: bool = True
+    deep_fruit_count: int = 0
 
 
 def _bag_expected_values(
@@ -147,6 +156,125 @@ def _q_to_policy_targets(
     return targets
 
 
+def _critical_games(observations: np.ndarray, network: PolicyValueNet, config: SearchConfig):
+    """Which games hold a board that deserves the three-drop refinement."""
+    layout = network.layout
+    tail = layout.max_fruits * layout.fruit_fields
+    types = observations[:, : tail : layout.fruit_fields]
+    critical = np.zeros(len(observations), dtype=bool)
+    if config.deep_on_watermelon:
+        critical |= (types == WATERMELON_TYPE).any(axis=1)
+    if config.deep_fruit_count > 0:
+        critical |= (types > 0).sum(axis=1) >= config.deep_fruit_count
+    return critical
+
+
+def _with_each_dealt_fruit(leaves: np.ndarray, network: PolicyValueNet) -> np.ndarray:
+    """Copies of each board with every fruit type the bag can deal set as the one to drop.
+
+    Result: [..., bag_types, observation_size]. The dealt fruit leaves the bag and the next fruit is
+    the most likely one left, as the value expectation does it.
+    """
+    layout = network.layout
+    tail = layout.max_fruits * layout.fruit_fields
+    bag_start = tail + 2
+    expanded = np.repeat(leaves[..., None, :], layout.bag_types, axis=-2)
+    for offset in range(layout.bag_types):
+        expanded[..., offset, tail] = float(offset + 1)
+        bag_slot = bag_start + offset
+        expanded[..., offset, bag_slot] -= (expanded[..., offset, bag_slot] > 0).astype(np.float32)
+        remaining = expanded[..., offset, bag_start : bag_start + layout.bag_types]
+        expanded[..., offset, tail + 1] = remaining.argmax(axis=-1) + 1
+    return expanded
+
+
+def _deepen_critical_games(
+    pool: EnvPool,
+    network: PolicyValueNet,
+    device: torch.device,
+    use_bf16: bool,
+    config: SearchConfig,
+    observations: np.ndarray,
+    candidates: np.ndarray,
+    candidates2: np.ndarray,
+    priors: np.ndarray,
+    q1: np.ndarray,
+    q2: np.ndarray,
+    r1: np.ndarray,
+    r2: np.ndarray,
+    probed2: Probe2Batch,
+    dead_branch: np.ndarray,
+) -> np.ndarray:
+    """Re-ranks the best first drops of critical games with a third drop; others keep `q1`.
+
+    A refined game chooses among the refined first drops only, so every compared value counts the
+    same three drops.
+    """
+    critical = _critical_games(observations, network, config)
+    if not critical.any():
+        return q1
+    reward = config.reward
+    layout = network.layout
+    tail = layout.max_fruits * layout.fruit_fields
+    games, first_count = q1.shape
+    moves = min(config.deep_moves, first_count)
+    branches = min(config.deep_ply2_k, q2.shape[2])
+
+    first = np.argsort(-q1, axis=1)[:, :moves]
+    q2_of_first = np.take_along_axis(q2, first[:, :, None], axis=1)
+    second = np.argsort(-q2_of_first, axis=2)[:, :, :branches]
+
+    def pick(array: np.ndarray) -> np.ndarray:
+        """The best first drops and, for each, its best second drops: [games, moves, branches]."""
+        by_first = np.take_along_axis(
+            array, first.reshape(games, moves, *([1] * (array.ndim - 2))), axis=1
+        )
+        return np.take_along_axis(
+            by_first, second.reshape(games, moves, branches, *([1] * (array.ndim - 3))), axis=2
+        )
+
+    leaves = pick(probed2.observations)
+    col1 = np.take_along_axis(candidates, first, axis=1)
+    col2 = pick(candidates2[..., None])[..., 0]
+    third_boards = _with_each_dealt_fruit(leaves, network)
+    rows = torch.from_numpy(third_boards.reshape(-1, third_boards.shape[-1])).to(device)
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+        logits3, _ = network(rows)
+    third_k = min(max(config.deep_ply3_k, 1), logits3.shape[-1])
+    col3 = torch.topk(logits3.float(), k=third_k, dim=-1).indices.cpu().numpy()
+    col3 = col3.reshape(*third_boards.shape[:-1], third_k)
+
+    probed3 = pool.probe3(col1, col2, col3, critical)
+    leaf_values = _bag_expected_values(
+        network,
+        probed3.observations,
+        device,
+        use_bf16,
+        fill_held_from_bag=True,
+        dead_mask=probed3.died,
+        risk_aversion=config.risk_aversion,
+        mirror_values=config.mirror_values,
+    )
+    r3 = _step_reward(probed3.score_gain, probed3.fruit_count, reward)
+    q3 = np.where(probed3.died, DEAD_SCORE, r3 + reward.discount * leaf_values)
+    best_third = q3.max(axis=-1)
+
+    # The third fruit is dealt from the bag, so each type counts by its share of what is left.
+    bag = leaves[..., tail + 2 : tail + 2 + layout.bag_types]
+    totals = bag.sum(axis=-1, keepdims=True)
+    shares = np.where(totals > 0, bag / np.maximum(totals, 1.0), 1.0 / layout.bag_types)
+    expected = (best_third * shares).sum(axis=-1)
+
+    first_gain = np.take_along_axis(r1, first, axis=1)[:, :, None]
+    first_prior = config.prior_weight * np.take_along_axis(priors, first, axis=1)[:, :, None]
+    deep = first_gain + reward.discount * (pick(r2) + reward.discount * expected) + first_prior
+    deep = np.where(pick(dead_branch), DEAD_SCORE + first_prior, deep)
+
+    refined = np.full_like(q1, 2.0 * DEAD_SCORE)
+    np.put_along_axis(refined, first, deep.max(axis=2), axis=1)
+    return np.where(critical[:, None], refined, q1)
+
+
 def search_policy_with_targets(
     pool: EnvPool,
     network: PolicyValueNet,
@@ -163,6 +291,8 @@ def search_policy_with_targets(
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     reward = config.reward
     generator = rng or np.random.default_rng(0)
+    if config.deep_moves > 0 and ply2_k <= 0:
+        raise ValueError("the three-drop refinement needs a two-drop search (ply2_top_k > 0)")
 
     @torch.no_grad()
     def choose_with_targets(observations: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -222,6 +352,24 @@ def search_policy_with_targets(
             )
             q2 = np.where(dead_branch, DEAD_SCORE + config.prior_weight * priors[:, :, None], q2)
             q1 = q2.max(axis=2)
+            if config.deep_moves > 0:
+                q1 = _deepen_critical_games(
+                    pool,
+                    network,
+                    device,
+                    use_bf16,
+                    config,
+                    observations,
+                    candidates,
+                    candidates2,
+                    priors,
+                    q1,
+                    q2,
+                    r1,
+                    r2,
+                    probed2,
+                    dead_branch,
+                )
 
         targets = _q_to_policy_targets(candidates, q1, columns, target_temperature)
         if sample_temperature > 0:

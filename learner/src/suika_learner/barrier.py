@@ -77,6 +77,14 @@ def main() -> None:
         action="store_true",
         help="score every board as the mean of its value and its mirror image's",
     )
+    parser.add_argument(
+        "--deep-moves",
+        type=int,
+        default=0,
+        help="re-rank this many first drops with a third drop on watermelon boards (0 = off)",
+    )
+    parser.add_argument("--deep-ply2-k", type=int, default=3)
+    parser.add_argument("--deep-ply3-k", type=int, default=3)
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     parser.add_argument("--no-exact-planning", action="store_true")
     args = parser.parse_args()
@@ -93,6 +101,9 @@ def main() -> None:
         exact_planning=not args.no_exact_planning,
         risk_aversion=args.risk,
         mirror_values=args.mirror_values,
+        deep_moves=args.deep_moves,
+        deep_ply2_k=args.deep_ply2_k,
+        deep_ply3_k=args.deep_ply3_k,
     )
     with EnvPool(args.workers, GAMES_PER_WORKER, network.layout.columns, log) as pool:
         policy = search_policy(pool, network, device, config)

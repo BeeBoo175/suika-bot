@@ -72,6 +72,16 @@ class ProbeBatch:
 
 
 @dataclass(frozen=True)
+class Probe3Batch:
+    """Non-destructive 3-ply lookahead: the third fruit is tried as every type the bag can deal."""
+
+    observations: np.ndarray  # [games, K1, K2, bag_types, K3, observation_size] float32
+    score_gain: np.ndarray  # [games, K1, K2, bag_types, K3] float32
+    died: np.ndarray  # [games, K1, K2, bag_types, K3] bool
+    fruit_count: np.ndarray  # [games, K1, K2, bag_types, K3] int
+
+
+@dataclass(frozen=True)
 class Probe2Batch:
     """Non-destructive 2-ply lookahead results for K1 x K2 candidate column pairs per game."""
 
@@ -465,6 +475,46 @@ class EnvPool:
             score_gain=score_gain,
             died=died,
             fruit_count=fruit_count,
+        )
+
+    def probe3(
+        self, col1: np.ndarray, col2: np.ndarray, col3: np.ndarray, active: np.ndarray
+    ) -> Probe3Batch:
+        """Simulates the third drop after the columns of the last `probe` and of `probe2`.
+
+        `col3` holds K3 columns for each third-fruit type the bag can deal, so the search can pick
+        the best column once the type is known. Games that are not `active` are not simulated. Only
+        the Rust pool offers this lookahead.
+        """
+        if self._rust is None:
+            raise NotImplementedError("the 3-ply lookahead needs the Rust pool")
+        c1 = np.asarray(col1, dtype=np.int64)
+        c2 = np.asarray(col2, dtype=np.int64)
+        c3 = np.asarray(col3, dtype=np.int64)
+        mask = np.asarray(active, dtype=bool)
+        bag_types = self.layout.bag_types
+        if c1.ndim != 2 or c1.shape[0] != self.size:
+            raise ValueError(f"probe3 col1 needs shape ({self.size}, K1), got {c1.shape}")
+        if c2.ndim != 3 or c2.shape[:2] != c1.shape:
+            raise ValueError(f"probe3 col2 needs shape ({c1.shape}, K2), got {c2.shape}")
+        if c3.ndim != 5 or c3.shape[:3] != c2.shape or c3.shape[3] != bag_types:
+            raise ValueError(
+                f"probe3 col3 needs shape ({c2.shape}, {bag_types}, K3), got {c3.shape}"
+            )
+        if mask.shape != (self.size,):
+            raise ValueError(f"probe3 needs one active flag per game, got {mask.shape}")
+        k1, k2, k3 = c1.shape[1], c2.shape[2], c3.shape[4]
+        obs_bytes, gain, died, fc = self._rust.probe3(
+            c1.tolist(), c2.tolist(), c3.tolist(), mask.tolist()
+        )
+        shape = (self.size, k1, k2, bag_types, k3)
+        return Probe3Batch(
+            observations=np.frombuffer(obs_bytes, dtype=np.float32)
+            .reshape(*shape, self.layout.observation_size)
+            .copy(),
+            score_gain=np.asarray(gain, dtype=np.float32).reshape(shape),
+            died=np.asarray(died, dtype=bool).reshape(shape),
+            fruit_count=np.asarray(fc, dtype=np.int64).reshape(shape),
         )
 
     def close(self) -> None:
