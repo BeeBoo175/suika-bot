@@ -79,6 +79,8 @@ from suika_learner.transitions import (
     build_nstep_episode,
     extract_grandmaster_transitions,
     mirror_transitions,
+    pair_merge_game_rows,
+    repeat_rows,
     with_melon_labels,
 )
 from suika_learner.weight_average import blend_into, scheduled_learning_rate
@@ -428,6 +430,19 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--rounds", type=int, default=40)
     parser.add_argument("--steps", type=int, default=96, help="1-ply steps per game per round")
     parser.add_argument("--n-step", type=int, default=20, help="multi-step TD return horizon")
+    parser.add_argument(
+        "--gm-n-step",
+        type=int,
+        default=0,
+        help="return horizon for the recorded expert games (0 = same as --n-step; a horizon longer "
+        "than a game gives the experts' full discounted return with no bootstrapping)",
+    )
+    parser.add_argument(
+        "--gm-success-repeat",
+        type=int,
+        default=0,
+        help="extra copies of the expert rows from games that merged a watermelon pair",
+    )
     parser.add_argument("--expectile", type=float, default=0.65, help="IQL upper-tail expectile")
     parser.add_argument(
         "--score-weight",
@@ -631,9 +646,10 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
     gm_trans = extract_grandmaster_transitions(
         data,
         td_cfg.reward,
-        n_step=td_cfg.n_step,
+        n_step=args.gm_n_step if args.gm_n_step > 0 else td_cfg.n_step,
         melon_horizon=td_cfg.melon_horizon if td_cfg.melon_weight > 0 else 0,
     )
+    gm_trans = repeat_rows(gm_trans, pair_merge_game_rows(data), args.gm_success_repeat)
     gm_pool = TransitionBuffer(
         len(gm_trans.returns_n), online.layout.observation_size, online.layout.columns
     )

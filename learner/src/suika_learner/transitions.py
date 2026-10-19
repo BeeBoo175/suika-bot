@@ -94,6 +94,36 @@ def with_melon_labels(
     return replace(batch, melon_soon=labels)
 
 
+def pair_merge_game_rows(data: ExpertData) -> np.ndarray:
+    """Indices of the recorded rows whose game merged a watermelon pair (a fruit above the
+    watermelon tier only exists after two watermelons merged)."""
+    layout = data.layout
+    slots = data.observations[:, : layout.max_fruits * layout.fruit_fields]
+    types = slots.reshape(len(data.observations), layout.max_fruits, layout.fruit_fields)[:, :, 0]
+    merged_games = np.unique(data.games[types.max(axis=1) > WATERMELON_TYPE])
+    return np.flatnonzero(np.isin(data.games, merged_games))
+
+
+def repeat_rows(batch: TransitionBatch, rows: np.ndarray, extra_copies: int) -> TransitionBatch:
+    """The batch with the given rows added `extra_copies` more times, so they are drawn that much
+    more often when batches are sampled uniformly."""
+    if extra_copies <= 0 or len(rows) == 0:
+        return batch
+    order = np.concatenate([np.arange(len(batch.returns_n)), np.tile(rows, extra_copies)])
+    return replace(
+        batch,
+        obs=batch.obs[order],
+        next_obs=batch.next_obs[order],
+        returns_n=batch.returns_n[order],
+        gamma_n=batch.gamma_n[order],
+        policy_targets=None if batch.policy_targets is None else batch.policy_targets[order],
+        has_policy_target=None
+        if batch.has_policy_target is None
+        else batch.has_policy_target[order],
+        melon_soon=None if batch.melon_soon is None else batch.melon_soon[order],
+    )
+
+
 def build_nstep_episode(
     obs_seq: np.ndarray,
     next_obs_seq: np.ndarray,
