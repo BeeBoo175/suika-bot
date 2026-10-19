@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import pytest
 
@@ -82,9 +84,14 @@ def test_records_are_written_one_json_line_per_game(tmp_path):
 
     write_records(records, output)
 
-    assert output.read_text(encoding="utf-8") == (
-        '{"seed": 7, "drops": 120, "score": 4500.0, "died": true, "watermelons": 1}\n'
-    )
+    rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1
+    assert rows[0]["seed"] == 7
+    assert rows[0]["drops"] == 120
+    assert rows[0]["score"] == 4500.0
+    assert rows[0]["died"] is True
+    assert rows[0]["watermelons"] == 1
+    assert rows[0]["pairMerges"] == 0
 
 
 def mixed_boards() -> ExpertData:

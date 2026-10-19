@@ -50,6 +50,53 @@ class GameRecord:
     score: float
     capped: bool
     watermelons: int = 0
+    # Where the game went wrong, for diagnosis. Drops of 0 mean the event never happened.
+    pair_merges: int = 0  # two watermelons merged into one
+    first_melon_drop: int = 0
+    first_melon_score: float = 0.0
+    second_melon_drop: int = 0
+    max_tier: int = 0  # the highest fruit type seen on the board
+    final_fruits: int = 0
+    final_min_y: float = 0.0  # extent of the last board's fruit
+    final_max_y: float = 0.0
+
+    def as_row(self) -> dict:
+        """The record as one JSON line of a per-game evaluation file."""
+        return {
+            "seed": self.seed,
+            "drops": self.drops,
+            "score": self.score,
+            "died": not self.capped,
+            "watermelons": self.watermelons,
+            "pairMerges": self.pair_merges,
+            "firstMelonDrop": self.first_melon_drop,
+            "firstMelonScore": self.first_melon_score,
+            "secondMelonDrop": self.second_melon_drop,
+            "maxTier": self.max_tier,
+            "finalFruits": self.final_fruits,
+            "finalMinY": self.final_min_y,
+            "finalMaxY": self.final_max_y,
+        }
+
+
+def _board_summary(
+    observations: np.ndarray, layout
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Per game: highest fruit type, fruit count, and the lowest and highest fruit y."""
+    slots = observations[:, : layout.max_fruits * layout.fruit_fields].reshape(
+        len(observations), layout.max_fruits, layout.fruit_fields
+    )
+    occupied = slots[:, :, 0] > 0
+    heights = slots[:, :, 2]
+    lowest = np.where(occupied, heights, np.inf).min(axis=1)
+    highest = np.where(occupied, heights, -np.inf).max(axis=1)
+    empty = ~occupied.any(axis=1)
+    return (
+        slots[:, :, 0].max(axis=1).astype(np.int64),
+        occupied.sum(axis=1),
+        np.where(empty, 0.0, lowest),
+        np.where(empty, 0.0, highest),
+    )
 
 
 def play(
@@ -75,6 +122,11 @@ def play(
     scores = np.zeros(pool.size)
     prev_melons = count_watermelons(observations, pool.layout)
     watermelons = np.zeros(pool.size, dtype=np.int64)
+    pair_merges = np.zeros(pool.size, dtype=np.int64)
+    first_melon_drop = np.zeros(pool.size, dtype=np.int64)
+    first_melon_score = np.zeros(pool.size)
+    second_melon_drop = np.zeros(pool.size, dtype=np.int64)
+    max_tier = np.zeros(pool.size, dtype=np.int64)
     records: list[GameRecord] = []
     while len(records) < len(seeds):
         batch = pool.step(policy(observations))
@@ -82,7 +134,15 @@ def play(
         scores += batch.score_gain
         next_melons = count_watermelons(observations, pool.layout)
         watermelons += np.maximum(next_melons - prev_melons, 0)
+        pair_merges += np.maximum(prev_melons - next_melons, 0) // 2
         prev_melons = next_melons
+        first_now = (watermelons >= 1) & (first_melon_drop == 0)
+        first_melon_drop[first_now] = batch.drops[first_now]
+        first_melon_score[first_now] = scores[first_now]
+        second_now = (watermelons >= 2) & (second_melon_drop == 0)
+        second_melon_drop[second_now] = batch.drops[second_now]
+        tier, fruits, lowest, highest = _board_summary(observations, pool.layout)
+        max_tier = np.maximum(max_tier, tier)
         finished = np.flatnonzero(batch.died | (batch.drops >= max_drops)).tolist()
         for game in finished:
             if current[game] is not None:
@@ -93,11 +153,24 @@ def play(
                         float(scores[game]),
                         not batch.died[game],
                         int(watermelons[game]),
+                        int(pair_merges[game]),
+                        int(first_melon_drop[game]),
+                        float(first_melon_score[game]),
+                        int(second_melon_drop[game]),
+                        int(max_tier[game]),
+                        int(fruits[game]),
+                        float(lowest[game]),
+                        float(highest[game]),
                     )
                 )
             current[game] = queue.pop(0) if queue else None
             scores[game] = 0
             watermelons[game] = 0
+            pair_merges[game] = 0
+            first_melon_drop[game] = 0
+            first_melon_score[game] = 0.0
+            second_melon_drop[game] = 0
+            max_tier[game] = 0
         if finished:
             observations[finished] = reset(finished)
             prev_melons[finished] = count_watermelons(observations[finished], pool.layout)

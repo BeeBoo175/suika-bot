@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 import torch
 
+from suika_learner import play_check
 from suika_learner.env_pool import EnvPool
 from suika_learner.expert_data import ExpertData, ObservationLayout, mirrored
 from suika_learner.imitation import column_policy_loss, split_games
@@ -248,3 +249,35 @@ def test_play_records_one_game_per_seed_on_real_workers():
         records = play(pool, random_policy(8, 0), [1, 2, 3, 4, 5], max_drops=15, log=Log())
     assert [record.seed for record in records] == [1, 2, 3, 4, 5]
     assert all(0 < record.drops <= 15 for record in records)
+
+
+def test_board_summary_reads_tier_count_and_extent_per_game():
+    boards = np.zeros((2, LAYOUT.observation_size), dtype=np.float32)
+    boards[0, 0:3] = [3, 100.0, 40.0]
+    boards[0, 3:6] = [7, 120.0, 90.0]
+
+    tier, fruits, lowest, highest = play_check._board_summary(boards, LAYOUT)
+
+    assert tier.tolist() == [7, 0]
+    assert fruits.tolist() == [2, 0]
+    assert lowest.tolist() == [40.0, 0.0]
+    assert highest.tolist() == [90.0, 0.0]
+
+
+def test_play_records_where_each_game_ended():
+    with EnvPool(workers=1, games_per_worker=2, columns=8, log=Log(echo=False)) as pool:
+        records = play_check.play(
+            pool,
+            lambda observations: np.zeros(len(observations), dtype=np.int64),
+            [1, 2],
+            40,
+            Log(echo=False),
+        )
+
+    for record in records:
+        row = record.as_row()
+        assert row["drops"] > 0
+        assert row["maxTier"] >= 1
+        assert row["finalFruits"] >= 1
+        assert row["finalMaxY"] >= row["finalMinY"]
+        assert row["pairMerges"] == 0

@@ -53,13 +53,7 @@ def second_watermelon_rate(records: list[GameRecord]) -> float:
 def write_records(records: list[GameRecord], output: Path) -> None:
     with output.open("w", encoding="utf-8") as handle:
         for record in records:
-            row = {
-                "seed": record.seed,
-                "drops": record.drops,
-                "score": record.score,
-                "died": not record.capped,
-                "watermelons": record.watermelons,
-            }
+            row = record.as_row()
             handle.write(json.dumps(row) + "\n")
 
 
