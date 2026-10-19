@@ -262,7 +262,7 @@ def rejection(stage: Stage) -> str | None:
     if not verdict_file.exists():
         return None
     verdict = json.loads(verdict_file.read_text(encoding="utf-8"))
-    if verdict["action"] not in ("worse", "noise"):
+    if verdict["action"] not in ("worse", "futile", "noise"):
         return None
     return f"{verdict['action']} at round {verdict['round']}: {verdict['reason']}"
 

@@ -204,6 +204,17 @@ def test_a_stage_whose_run_was_rejected_stops_the_pipeline_before_the_next_stage
     assert calls == []
 
 
+@pytest.mark.parametrize("action", ["worse", "futile", "noise"])
+def test_every_stopping_verdict_is_a_rejection(tmp_path: Path, action: str):
+    run_dir = tmp_path / "variant-distill"
+    run_dir.mkdir()
+    (run_dir / "verdict.json").write_text(
+        f'{{"action": "{action}", "reason": "stopped", "round": 30}}', encoding="utf-8"
+    )
+
+    assert pipeline.rejection(Stage("d", "m", (), run_dir / "finished.txt")) is not None
+
+
 def test_a_promoted_run_is_not_a_rejection(tmp_path: Path):
     run_dir = tmp_path / "variant-distill"
     run_dir.mkdir()
