@@ -223,3 +223,13 @@ def test_imitation_pauses_after_an_epoch_and_resumes_to_the_same_weights(tmp_pat
 
     for ours, theirs in zip(resumed.parameters(), uninterrupted.parameters(), strict=True):
         assert torch.allclose(ours.cpu(), theirs.cpu(), atol=1e-5)
+
+
+def test_a_snapshot_from_before_a_setting_existed_resumes_with_its_default():
+    older = {"n_step": "30"}
+    current = {"n_step": "30", "own_melon_share": "0.0"}
+
+    check_settings(older, current, Path("run"))
+
+    with pytest.raises(StateMismatchError, match="own_melon_share"):
+        check_settings(older, {**current, "own_melon_share": "0.3"}, Path("run"))
