@@ -90,7 +90,10 @@ ADDED_SETTING_DEFAULTS = {"own_melon_share": "0.0"}
 
 
 def check_settings(saved: dict[str, Any], current: dict[str, Any], run_dir: Path) -> None:
-    saved = {**ADDED_SETTING_DEFAULTS, **saved}
+    saved = {
+        **{name: value for name, value in ADDED_SETTING_DEFAULTS.items() if name in current},
+        **saved,
+    }
     differing = sorted(
         name for name in saved.keys() | current.keys() if saved.get(name) != current.get(name)
     )
