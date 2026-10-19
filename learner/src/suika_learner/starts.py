@@ -19,6 +19,8 @@ NEAR_DEATH_MIN_BEFORE = 20
 NEAR_DEATH_MAX_BEFORE = 60
 NEAR_DEATH_MIN_READY = 2000
 NEAR_DEATH_RING_CAPACITY = 20_000
+MELON_RING_CAPACITY = 5_000
+MELON_RING_MIN_READY = 100
 
 
 def count_watermelons(observations: np.ndarray, layout: ObservationLayout) -> np.ndarray:
@@ -95,6 +97,9 @@ class StartSampler:
         near_death_ring: NearDeathRing | None = None,
         near_death_min_ready: int = NEAR_DEATH_MIN_READY,
         melon_share: float = 0.0,
+        own_melon_ring: NearDeathRing | None = None,
+        own_melon_share: float = 0.0,
+        own_melon_min_ready: int = MELON_RING_MIN_READY,
     ):
         if not 0 <= late_share <= 1:
             raise ValueError(f"late_share must lie in 0..1, not {late_share}")
@@ -103,10 +108,12 @@ class StartSampler:
                 f"late_share + near_death_share must lie in 0..1, "
                 f"got {late_share} + {near_death_share}"
             )
-        if not 0 <= melon_share <= 1 or melon_share + late_share + near_death_share > 1.0 + 1e-9:
+        shares = melon_share + late_share + near_death_share + own_melon_share
+        if not 0 <= melon_share <= 1 or not 0 <= own_melon_share <= 1 or shares > 1.0 + 1e-9:
             raise ValueError(
                 f"the start shares must add up to at most 1, got near-death {near_death_share}, "
-                f"late {late_share}, one-watermelon {melon_share}"
+                f"late {late_share}, one-watermelon {melon_share}, own watermelon "
+                f"{own_melon_share}"
             )
         self._melon_rows = one_watermelon_rows(data) if melon_share > 0 else None
         if self._melon_rows is not None and len(self._melon_rows) == 0:
@@ -120,6 +127,9 @@ class StartSampler:
         self._near_death_share = near_death_share
         self._near_death_ring = near_death_ring
         self._near_death_min_ready = near_death_min_ready
+        self._own_melon_ring = own_melon_ring
+        self._own_melon_share = own_melon_share
+        self._own_melon_min_ready = own_melon_min_ready
         self._rng = rng
 
     def sample(self, count: int) -> list[dict | None]:
@@ -134,7 +144,13 @@ class StartSampler:
             and self._near_death_ring.size >= self._near_death_min_ready
         )
         ring_cutoff = self._near_death_share if ring_ready else 0.0
-        melon_cutoff = ring_cutoff + self._melon_share
+        own_ready = (
+            self._own_melon_ring is not None
+            and self._own_melon_share > 0
+            and self._own_melon_ring.size >= self._own_melon_min_ready
+        )
+        own_cutoff = ring_cutoff + (self._own_melon_share if own_ready else 0.0)
+        melon_cutoff = own_cutoff + self._melon_share
         late_cutoff = melon_cutoff + self._late_share
         starts: list[dict | None] = []
         for _ in range(count):
@@ -142,6 +158,9 @@ class StartSampler:
             if roll < ring_cutoff:
                 assert self._near_death_ring is not None
                 starts.append(self._start_from(self._near_death_ring.sample_row(self._rng)))
+            elif roll < own_cutoff:
+                assert self._own_melon_ring is not None
+                starts.append(self._start_from(self._own_melon_ring.sample_row(self._rng)))
             elif roll < melon_cutoff:
                 assert self._melon_rows is not None
                 starts.append(self._start_from(self._melon_rows[self._draw(len(self._melon_rows))]))

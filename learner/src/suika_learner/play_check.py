@@ -133,8 +133,11 @@ def play(
         observations = batch.observations
         scores += batch.score_gain
         next_melons = count_watermelons(observations, pool.layout)
-        watermelons += np.maximum(next_melons - prev_melons, 0)
-        pair_merges += np.maximum(prev_melons - next_melons, 0) // 2
+        # Watermelons only disappear by merging with each other. A second one that forms and merges
+        # in the same drop lowers the count by one, so an odd decrease also counts as a formation.
+        vanished = np.maximum(prev_melons - next_melons, 0)
+        watermelons += np.maximum(next_melons - prev_melons, 0) + vanished % 2
+        pair_merges += (vanished + 1) // 2
         prev_melons = next_melons
         first_now = (watermelons >= 1) & (first_melon_drop == 0)
         first_melon_drop[first_now] = batch.drops[first_now]

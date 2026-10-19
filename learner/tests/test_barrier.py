@@ -6,7 +6,7 @@ import pytest
 from suika_learner.barrier import one_watermelon_starts, second_watermelon_rate, write_records
 from suika_learner.expert_data import ExpertData, ObservationLayout
 from suika_learner.play_check import GameRecord
-from suika_learner.starts import MIN_START_DROP, WATERMELON_TYPE, StartSampler
+from suika_learner.starts import MIN_START_DROP, WATERMELON_TYPE, NearDeathRing, StartSampler
 
 LAYOUT = ObservationLayout(
     observation_size=199, max_fruits=64, fruit_fields=3, bag_types=5, columns=8
@@ -136,3 +136,32 @@ def test_asking_for_one_watermelon_starts_when_none_are_recorded_is_an_error():
 
     with pytest.raises(ValueError, match="exactly one watermelon"):
         StartSampler(data, 0.0, np.random.default_rng(1), melon_share=0.5)
+
+
+def own_melon_sampler(ring: NearDeathRing, min_ready: int, share: float = 1.0) -> StartSampler:
+    data = boards_with_watermelons([0, 1] * 10, MIN_START_DROP)
+    return StartSampler(
+        data,
+        0.0,
+        np.random.default_rng(1),
+        own_melon_ring=ring,
+        own_melon_share=share,
+        own_melon_min_ready=min_ready,
+    )
+
+
+def test_own_melon_starts_come_from_the_ring_once_it_is_ready():
+    ring = NearDeathRing(10, LAYOUT.observation_size)
+    boards = np.zeros((4, LAYOUT.observation_size), dtype=np.float32)
+    boards[:, 0:3] = [WATERMELON_TYPE, 150.0, 300.0]
+    ring.add(boards)
+
+    assert own_melon_sampler(ring, min_ready=5).sample(3) == [None, None, None]
+    assert all(start is not None for start in own_melon_sampler(ring, min_ready=4).sample(3))
+
+
+def test_start_shares_including_the_own_melon_share_cannot_exceed_one():
+    data = boards_with_watermelons([0, 1] * 10, MIN_START_DROP)
+
+    with pytest.raises(ValueError, match="add up"):
+        StartSampler(data, 0.6, np.random.default_rng(1), own_melon_share=0.6)

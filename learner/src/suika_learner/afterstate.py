@@ -65,11 +65,13 @@ from suika_learner.run_state import (
 )
 from suika_learner.search import SearchConfig, search_policy, search_policy_with_targets
 from suika_learner.starts import (
+    MELON_RING_CAPACITY,
     NEAR_DEATH_MAX_BEFORE,
     NEAR_DEATH_MIN_BEFORE,
     NEAR_DEATH_RING_CAPACITY,
     NearDeathRing,
     StartSampler,
+    count_watermelons,
 )
 from suika_learner.transitions import (
     TransitionBatch,
@@ -278,6 +280,7 @@ def _collect_afterstate_steps(
     near_death_ring: NearDeathRing | None = None,
     slot_histories: list[deque[np.ndarray]] | None = None,
     melon_horizon: int = 0,
+    own_melon_ring: NearDeathRing | None = None,
 ) -> tuple[TransitionBatch, np.ndarray, int, list[int], dict]:
     choose = search_policy_with_targets(
         pool,
@@ -301,6 +304,7 @@ def _collect_afterstate_steps(
     gain_watch: list[np.ndarray] = []
     ep_drops: list[int] = []
     started = time.monotonic()
+    had_melon = count_watermelons(observations, network.layout) >= 1
 
     for t in range(steps):
         actions, probs = choose(observations)
@@ -329,6 +333,14 @@ def _collect_afterstate_steps(
         gain_watch.append(batch.score_gain[:watched].copy())
 
         observations = batch.observations
+        if own_melon_ring is not None:
+            # The board right after a game's first watermelon is a start for the stage the
+            # recorded games hardly cover.
+            holds_melon = count_watermelons(observations, network.layout) >= 1
+            first_melon = np.flatnonzero(holds_melon & ~had_melon & ~done)
+            if len(first_melon) > 0:
+                own_melon_ring.add(observations[first_melon].copy())
+            had_melon = holds_melon
         ended = np.flatnonzero(done).tolist()
         if ended:
             for g in ended:
@@ -345,6 +357,7 @@ def _collect_afterstate_steps(
             observations[ended] = pool.reset(
                 ended, seeds, sampler.sample(len(ended)), lambda: sampler.sample(1)[0]
             )
+            had_melon[ended] = count_watermelons(observations[ended], network.layout) >= 1
 
     dt = max(time.monotonic() - started, 1e-4)
     watched_chunk = {
@@ -475,6 +488,12 @@ def _arguments() -> argparse.Namespace:
         type=float,
         default=0.0,
         help="share of self-play starts from recorded boards that already hold one watermelon",
+    )
+    parser.add_argument(
+        "--own-melon-share",
+        type=float,
+        default=0.0,
+        help="share of self-play starts from the model's own boards right after a first watermelon",
     )
     parser.add_argument(
         "--save-every",
@@ -627,6 +646,11 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
         if args.near_death_share > 0
         else None
     )
+    own_melon_ring = (
+        NearDeathRing(MELON_RING_CAPACITY, online.layout.observation_size)
+        if args.own_melon_share > 0
+        else None
+    )
     sampler_rng = np.random.default_rng(args.seed)
     sampler = StartSampler(
         data,
@@ -635,6 +659,8 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
         near_death_share=args.near_death_share,
         near_death_ring=near_death_ring,
         melon_share=args.melon_start_share,
+        own_melon_ring=own_melon_ring,
+        own_melon_share=args.own_melon_share,
     )
 
     eval_seeds = list(range(EVAL_FIRST_SEED, EVAL_FIRST_SEED + args.eval_seeds))
@@ -755,6 +781,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
                 near_death_ring=near_death_ring,
                 slot_histories=slot_histories,
                 melon_horizon=td_cfg.melon_horizon if td_cfg.melon_weight > 0 else 0,
+                own_melon_ring=own_melon_ring,
             )
             stats = pending.result() if pending is not None else _empty_learner_stats()
             if pending is not None and not math.isfinite(stats["valueLoss"]):
@@ -803,6 +830,8 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
             dt = max(time.monotonic() - t0, 1e-4)
             med = float(np.median(ep_drops)) if ep_drops else 0.0
             nd_tag = f", nd_ring {near_death_ring.size:,}" if near_death_ring is not None else ""
+            if own_melon_ring is not None:
+                nd_tag += f", own_melon_ring {own_melon_ring.size:,}"
             log.info(
                 SOURCE,
                 f"round {r}/{args.rounds} ({dt:.1f}s): collected {len(sp_batch.returns_n):,} "
