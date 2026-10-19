@@ -504,6 +504,12 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--gate-grace", type=int, default=30, help="no verdict before this round")
     parser.add_argument("--gate-cap", type=int, default=60, help="last round of the proof")
     parser.add_argument(
+        "--gate-futile-below",
+        type=float,
+        default=None,
+        help="stop at the grace round when the paired difference is not above this value",
+    )
+    parser.add_argument(
         "--gate-metric", default="breakthrough", choices=("drops", "score", "breakthrough")
     )
     parser.add_argument("--eval-every", type=int, default=5)
@@ -890,7 +896,12 @@ def _reference_directories(args: argparse.Namespace) -> list[Path]:
 def _gate_policy(args: argparse.Namespace) -> GatePolicy | None:
     if args.gate_reference is None:
         return None
-    return GatePolicy(args.gate_grace, args.gate_cap, args.gate_metric)
+    return GatePolicy(
+        args.gate_grace,
+        args.gate_cap,
+        args.gate_metric,
+        futile_below=args.gate_futile_below,
+    )
 
 
 def _best_value(tests: list[EvalRecord]) -> float:

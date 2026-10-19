@@ -155,6 +155,9 @@ def pause_path(name: str) -> Path:
 # Rounds of grace and of proof per stage: a variant is judged against its reference between them.
 GATE_ROUNDS = {"warm": (15, 30), "distill": (30, 60)}
 STAGE_KEYS = ("imitation", "warm", "distill")
+# A variant whose paired difference at the grace round is not above this stops there, for the
+# hardware time of its second half is better spent on the next idea.
+FUTILE_BELOW = 0.0
 
 
 def gate_settings(reference: str | None) -> dict[str, dict[str, str]]:
@@ -170,6 +173,7 @@ def gate_settings(reference: str | None) -> dict[str, dict[str, str]]:
             ),
             "--gate-grace": str(grace),
             "--gate-cap": str(cap),
+            "--gate-futile-below": str(FUTILE_BELOW),
         }
         for key, (grace, cap) in GATE_ROUNDS.items()
     }

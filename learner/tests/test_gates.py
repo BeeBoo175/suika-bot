@@ -151,3 +151,32 @@ def test_a_test_is_paired_only_when_every_reference_made_it():
 
     assert [item.round for item in ours] == [20, 30]
     assert all(len(group) == 2 for group in groups)
+
+
+FUTILE_POLICY = GatePolicy(grace_round=30, cap_round=60, futile_below=0.0)
+EARLY_ROUNDS = [20, 25, 30]
+
+
+def test_a_variant_with_no_positive_sign_stops_as_futile_at_the_grace_round():
+    reference = outcomes_at(EARLY_ROUNDS, BASE, 0)
+
+    verdict = decide(FUTILE_POLICY, 30, reference, [reference])
+
+    assert verdict.action == "futile"
+    assert verdict.stops
+
+
+def test_a_variant_ahead_at_the_grace_round_is_not_futile():
+    verdict = decide(
+        FUTILE_POLICY, 30, outcomes_at(EARLY_ROUNDS, BASE, 40), [outcomes_at(EARLY_ROUNDS, BASE, 0)]
+    )
+
+    assert verdict.action == "promote"
+
+
+def test_without_a_futility_threshold_an_unproven_variant_keeps_going_to_the_cap():
+    reference = outcomes_at(EARLY_ROUNDS, BASE, 0)
+
+    verdict = decide(POLICY, 30, reference, [reference])
+
+    assert verdict.action == "continue"

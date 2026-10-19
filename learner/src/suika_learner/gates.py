@@ -5,6 +5,8 @@ by game. The gate pools the last few tests, bootstraps the paired difference and
   - before the grace round nothing is decided, so a method that starts slowly is not killed;
   - after it, a variant that is clearly worse than the reference stops (`worse`);
   - a variant whose interval lies above zero is promoted early (`promote`);
+  - at the grace round, a variant whose paired difference is not above `futile_below` stops
+    (`futile`): an idea with no positive sign halfway through is not worth the other half;
   - at the cap round, a variant that did not clearly gain stops as indistinguishable from noise
     (`noise`), because more rounds of an unproven method cost compute and rarely change the answer.
 Tests are noisy, so these rules are conservative; they remove clear failures and unproven runs,
@@ -44,6 +46,7 @@ class GatePolicy:
     metric: str = "drops"
     window: int = 3
     confidence: float = 0.9
+    futile_below: float | None = None
 
     def __post_init__(self) -> None:
         if self.metric not in METRICS:
@@ -54,7 +57,7 @@ class GatePolicy:
 
 @dataclass(frozen=True)
 class Verdict:
-    action: str  # continue, worse, promote or noise
+    action: str  # continue, worse, futile, promote or noise
     reason: str
     round: int
     difference: float = 0.0
@@ -63,7 +66,7 @@ class Verdict:
 
     @property
     def stops(self) -> bool:
-        return self.action in ("worse", "noise")
+        return self.action in ("worse", "futile", "noise")
 
 
 def append_test(directory: Path, record: EvalRecord) -> None:
@@ -163,6 +166,10 @@ def decide(
     figures = f"{policy.metric} {difference:+.3f} [{low:+.3f}, {high:+.3f}] vs the reference"
     if high < 0.0:
         return Verdict("worse", f"clearly worse: {figures}", round_number, difference, low, high)
+    if policy.futile_below is not None and round_number == policy.grace_round:
+        if difference <= policy.futile_below:
+            reason = f"no positive sign at the grace round: {figures}"
+            return Verdict("futile", reason, round_number, difference, low, high)
     if low > 0.0:
         return Verdict("promote", f"clearly better: {figures}", round_number, difference, low, high)
     if round_number >= policy.cap_round:
