@@ -27,6 +27,7 @@ from suika_learner.expert_data import (
     load,
     mirrored,
 )
+from suika_learner.expert_games import MODES, games_for_mode, select_games, solo_game_ids
 from suika_learner.log import Log
 from suika_learner.model import NetworkConfig, PolicyValueNet, pick_device, save_network
 from suika_learner.run_state import (
@@ -80,12 +81,15 @@ def default_model() -> Path:
 
 
 def split_games(
-    data: ExpertData, seed: int, held_out_share: float = HELD_OUT_SHARE
+    data: ExpertData,
+    seed: int,
+    held_out_share: float = HELD_OUT_SHARE,
+    held_pool: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Row indices of training and held-out examples, whole games on one side only."""
     if held_out_share <= 0.0:
         return np.arange(len(data.games), dtype=np.int64), np.empty(0, dtype=np.int64)
-    games = np.unique(data.games)
+    games = np.unique(data.games) if held_pool is None else np.intersect1d(held_pool, data.games)
     held = np.random.default_rng(seed).permutation(games)[: int(len(games) * held_out_share)]
     is_held = np.isin(data.games, held)
     return np.flatnonzero(~is_held), np.flatnonzero(is_held)
@@ -166,6 +170,7 @@ def train(
     ema_decay: float = 0.0,
     warmup_epochs: int = 0,
     held_out_share: float = HELD_OUT_SHARE,
+    held_pool: np.ndarray | None = None,
     checkpoint_path: Path | None = None,
     settings: dict[str, str] | None = None,
     pause_requested: Callable[[], bool] | None = None,
@@ -175,7 +180,7 @@ def train(
     config = config or NetworkConfig()
     torch.manual_seed(seed)
     device = pick_device()
-    train_rows, held_rows = split_games(data, seed, held_out_share)
+    train_rows, held_rows = split_games(data, seed, held_out_share, held_pool)
     train_observations, train_columns = data.observations[train_rows], data.columns[train_rows]
     train_drops = data.drops[train_rows]
     flipped, flipped_columns = mirrored(
@@ -338,6 +343,19 @@ def main() -> None:
     parser.add_argument("--dropout", type=float, default=0.0)
     parser.add_argument("--label-sigma", type=float, default=0.0)
     parser.add_argument(
+        "--expert-games",
+        choices=MODES,
+        default="all",
+        help="which recorded games to learn from: all, solo only, or solo plus strong "
+        "cooperative boards",
+    )
+    parser.add_argument(
+        "--held-out-solo",
+        action="store_true",
+        help="hold out games from the solo games only, so runs on different game sets are scored "
+        "on the same games",
+    )
+    parser.add_argument(
         "--jitter",
         type=float,
         default=0.0,
@@ -363,6 +381,8 @@ def main() -> None:
     args = parser.parse_args()
     log = Log(args.log)
     data = load(args.dataset or default_dataset(args.columns))
+    held_pool = solo_game_ids(data) if args.held_out_solo or args.expert_games == "solo" else None
+    data = select_games(data, games_for_mode(data, args.expert_games))
     config = NetworkConfig(
         width=args.width,
         layers=args.layers,
@@ -395,6 +415,7 @@ def main() -> None:
             ema_decay=args.ema_decay,
             warmup_epochs=args.warmup_epochs,
             held_out_share=args.held_out_share,
+            held_pool=held_pool,
             checkpoint_path=checkpoint_path,
             settings=training_settings(vars(args)),
             pause_requested=lambda: pause_file is not None and pause_file.exists(),

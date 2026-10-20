@@ -30,6 +30,7 @@ from torch import nn
 
 from suika_learner.env_pool import REPO_ROOT, EnvPool
 from suika_learner.expert_data import DEFAULT_COLUMNS, default_dataset, load
+from suika_learner.expert_games import MODES, games_for_mode, select_games
 from suika_learner.gates import (
     TESTS_FILE,
     EvalRecord,
@@ -438,6 +439,13 @@ def _arguments() -> argparse.Namespace:
         "than a game gives the experts' full discounted return with no bootstrapping)",
     )
     parser.add_argument(
+        "--expert-games",
+        choices=MODES,
+        default="all",
+        help="which recorded games feed the expert part of training: all, solo only, or solo plus "
+        "strong cooperative boards",
+    )
+    parser.add_argument(
         "--gm-success-repeat",
         type=int,
         default=0,
@@ -644,12 +652,16 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
 
     data = load(default_dataset(DEFAULT_COLUMNS))
     gm_trans = extract_grandmaster_transitions(
-        data,
+        select_games(data, games_for_mode(data, args.expert_games)),
         td_cfg.reward,
         n_step=args.gm_n_step if args.gm_n_step > 0 else td_cfg.n_step,
         melon_horizon=td_cfg.melon_horizon if td_cfg.melon_weight > 0 else 0,
     )
-    gm_trans = repeat_rows(gm_trans, pair_merge_game_rows(data), args.gm_success_repeat)
+    gm_trans = repeat_rows(
+        gm_trans,
+        pair_merge_game_rows(select_games(data, games_for_mode(data, args.expert_games))),
+        args.gm_success_repeat,
+    )
     gm_pool = TransitionBuffer(
         len(gm_trans.returns_n), online.layout.observation_size, online.layout.columns
     )
