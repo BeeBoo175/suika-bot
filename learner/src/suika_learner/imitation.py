@@ -19,7 +19,14 @@ import torch
 from torch import nn
 
 from suika_learner.env_pool import REPO_ROOT
-from suika_learner.expert_data import DEFAULT_COLUMNS, ExpertData, default_dataset, load, mirrored
+from suika_learner.expert_data import (
+    DEFAULT_COLUMNS,
+    ExpertData,
+    ObservationLayout,
+    default_dataset,
+    load,
+    mirrored,
+)
 from suika_learner.log import Log
 from suika_learner.model import NetworkConfig, PolicyValueNet, pick_device, save_network
 from suika_learner.run_state import (
@@ -124,6 +131,24 @@ def evaluate(
     return report
 
 
+def jitter_fruit_positions(
+    rows: torch.Tensor, layout: ObservationLayout, sigma: float, generator: torch.Generator
+) -> torch.Tensor:
+    """A copy of the boards with every fruit moved by Gaussian noise of `sigma` pixels in x and y.
+
+    Recorded boards are one sample of physically similar boards; a small shift teaches the network
+    that a fruit a pixel away is the same situation.
+    """
+    jittered = rows.clone()
+    slots = jittered[:, : layout.max_fruits * layout.fruit_fields].view(
+        len(rows), layout.max_fruits, layout.fruit_fields
+    )
+    occupied = slots[:, :, 0] > 0
+    noise = torch.randn(slots[:, :, 1:3].shape, device=rows.device, generator=generator)
+    slots[:, :, 1:3] += sigma * noise * occupied.unsqueeze(-1)
+    return jittered
+
+
 def train(
     data: ExpertData,
     epochs: int,
@@ -135,6 +160,7 @@ def train(
     train_value: bool = False,
     value_coef: float = 0.5,
     label_sigma: float = 0.0,
+    jitter: float = 0.0,
     quality_weight: bool = False,
     weight_decay: float = 1e-4,
     ema_decay: float = 0.0,
@@ -223,7 +249,10 @@ def train(
                 for group in optimizer.param_groups:
                     group["lr"] = learning_rate * scale
             index = order[start : start + batch]
-            logits, values = network(train_x[index])
+            batch_x = train_x[index]
+            if jitter > 0.0:
+                batch_x = jitter_fruit_positions(batch_x, data.layout, jitter, generator)
+            logits, values = network(batch_x)
             per_example = column_policy_loss(logits, train_y[index], label_sigma)
             weights = train_w[index]
             policy_loss = (per_example * weights).sum() / weights.sum().clamp(min=1e-5)
@@ -308,6 +337,12 @@ def main() -> None:
     parser.add_argument("--queue-in-encoder", action="store_true")
     parser.add_argument("--dropout", type=float, default=0.0)
     parser.add_argument("--label-sigma", type=float, default=0.0)
+    parser.add_argument(
+        "--jitter",
+        type=float,
+        default=0.0,
+        help="move every fruit of each training board by Gaussian noise of this many pixels",
+    )
     parser.add_argument("--quality-weight", action="store_true")
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--ema-decay", type=float, default=0.0)
@@ -354,6 +389,7 @@ def main() -> None:
             train_value=args.train_value,
             value_coef=args.value_coef,
             label_sigma=args.label_sigma,
+            jitter=args.jitter,
             quality_weight=args.quality_weight,
             weight_decay=args.weight_decay,
             ema_decay=args.ema_decay,
