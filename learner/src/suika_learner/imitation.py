@@ -31,6 +31,7 @@ from suika_learner.expert_games import MODES, games_for_mode, select_games, solo
 from suika_learner.expert_labels import approach_window_rows, next_columns, soon_targets
 from suika_learner.log import Log
 from suika_learner.model import NetworkConfig, PolicyValueNet, pick_device, save_network
+from suika_learner.relabel_expert import load_search_targets
 from suika_learner.run_state import (
     PAUSED_EXIT_CODE,
     RunPausedError,
@@ -75,6 +76,22 @@ def column_policy_loss(
     soft = torch.softmax(-0.5 * dist2 / (label_sigma * label_sigma), dim=-1)
     log_probs = nn.functional.log_softmax(logits, dim=-1)
     return -(soft * log_probs).sum(dim=-1)
+
+
+def blended_targets(
+    expert_columns: torch.Tensor, search_targets: torch.Tensor, blend: float
+) -> torch.Tensor:
+    """The expert's move mixed with the search's scores for the same board.
+
+    Rows with no search scores (all zeros) keep the expert's move alone.
+    """
+    expert = nn.functional.one_hot(expert_columns, search_targets.size(-1)).to(search_targets.dtype)
+    has_search = (search_targets.sum(dim=-1, keepdim=True) > 0).to(search_targets.dtype)
+    return (1.0 - blend * has_search) * expert + blend * has_search * search_targets
+
+
+def soft_policy_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    return -(targets * nn.functional.log_softmax(logits, dim=-1)).sum(dim=-1)
 
 
 def default_model() -> Path:
@@ -202,6 +219,8 @@ def train(
     value_coef: float = 0.5,
     label_sigma: float = 0.0,
     jitter: float = 0.0,
+    search_targets: np.ndarray | None = None,
+    search_blend: float = 0.5,
     aux_chunk: int = 0,
     aux_soon: bool = False,
     aux_weight: float = 0.3,
@@ -237,6 +256,13 @@ def train(
         drop_weights = drop_weights * game_quality_weights(data, train_rows)
     raw_weights = np.concatenate([drop_weights, drop_weights])
     train_w = torch.from_numpy(raw_weights).to(device)
+    blend_targets: torch.Tensor | None = None
+    if search_targets is not None:
+        own = search_targets[train_rows]
+        flipped_search = own[:, ::-1]
+        blend_targets = torch.from_numpy(
+            np.ascontiguousarray(np.concatenate([own, flipped_search]))
+        ).to(device)
     chunk_labels = soon_labels = None
     if aux_chunk > 0:
         future = next_columns(data, aux_chunk)[train_rows]
@@ -313,7 +339,11 @@ def train(
                 logits, values, aux = network.forward_with_aux(batch_x)
             else:
                 logits, values = network(batch_x)
-            per_example = column_policy_loss(logits, train_y[index], label_sigma)
+            if blend_targets is not None:
+                mixed = blended_targets(train_y[index], blend_targets[index], search_blend)
+                per_example = soft_policy_loss(logits, mixed)
+            else:
+                per_example = column_policy_loss(logits, train_y[index], label_sigma)
             weights = train_w[index]
             policy_loss = (per_example * weights).sum() / weights.sum().clamp(min=1e-5)
             loss = policy_loss
@@ -417,6 +447,17 @@ def main() -> None:
     )
     parser.add_argument("--aux-weight", type=float, default=0.3)
     parser.add_argument(
+        "--search-targets",
+        type=Path,
+        help="directory of search scores for every recorded board (relabel_expert.py)",
+    )
+    parser.add_argument(
+        "--search-blend",
+        type=float,
+        default=0.5,
+        help="share of the policy target taken from the search scores instead of the expert's move",
+    )
+    parser.add_argument(
         "--barrier-weight",
         type=float,
         default=1.0,
@@ -461,6 +502,11 @@ def main() -> None:
     args = parser.parse_args()
     log = Log(args.log)
     data = load(args.dataset or default_dataset(args.columns))
+    search_targets = (
+        None
+        if args.search_targets is None
+        else load_search_targets(args.search_targets, len(data.observations), data.layout.columns)
+    )
     held_pool = solo_game_ids(data) if args.held_out_solo or args.expert_games == "solo" else None
     data = select_games(data, games_for_mode(data, args.expert_games))
     config = NetworkConfig(
@@ -491,6 +537,8 @@ def main() -> None:
             value_coef=args.value_coef,
             label_sigma=args.label_sigma,
             jitter=args.jitter,
+            search_targets=search_targets,
+            search_blend=args.search_blend,
             aux_chunk=args.aux_chunk,
             aux_soon=args.aux_soon,
             aux_weight=args.aux_weight,
