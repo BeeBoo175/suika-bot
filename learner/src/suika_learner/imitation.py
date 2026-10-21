@@ -135,10 +135,15 @@ def evaluate(
     return report
 
 
+PIXELS_PER_WORLD_UNIT = 4500.0
+
+
 def jitter_fruit_positions(
     rows: torch.Tensor, layout: ObservationLayout, sigma: float, generator: torch.Generator
 ) -> torch.Tensor:
     """A copy of the boards with every fruit moved by Gaussian noise of `sigma` pixels in x and y.
+
+    Observations hold world units, which are 1 / PIXELS_PER_WORLD_UNIT of a pixel.
 
     Recorded boards are one sample of physically similar boards; a small shift teaches the network
     that a fruit a pixel away is the same situation.
@@ -149,7 +154,7 @@ def jitter_fruit_positions(
     )
     occupied = slots[:, :, 0] > 0
     noise = torch.randn(slots[:, :, 1:3].shape, device=rows.device, generator=generator)
-    slots[:, :, 1:3] += sigma * noise * occupied.unsqueeze(-1)
+    slots[:, :, 1:3] += (sigma / PIXELS_PER_WORLD_UNIT) * noise * occupied.unsqueeze(-1)
     return jittered
 
 

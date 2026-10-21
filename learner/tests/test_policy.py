@@ -283,17 +283,17 @@ def test_play_records_where_each_game_ended():
         assert row["pairMerges"] == 0
 
 
-def test_jitter_moves_fruit_but_not_empty_slots_or_types():
-    from suika_learner.imitation import jitter_fruit_positions
+def test_jitter_moves_fruit_by_pixels_not_world_units_and_leaves_empty_slots_and_types():
+    from suika_learner.imitation import PIXELS_PER_WORLD_UNIT, jitter_fruit_positions
 
-    boards = torch.zeros((50, LAYOUT.observation_size))
-    boards[:, 0:3] = torch.tensor([4.0, 100.0, 200.0])
+    boards = torch.zeros((200, LAYOUT.observation_size))
+    boards[:, 0:3] = torch.tensor([4.0, 0.1, 0.3])
     generator = torch.Generator().manual_seed(0)
 
-    jittered = jitter_fruit_positions(boards, LAYOUT, 2.0, generator)
+    jittered = jitter_fruit_positions(boards, LAYOUT, 3.0, generator)
 
     assert torch.equal(jittered[:, 0], boards[:, 0])
     assert torch.equal(jittered[:, 3:], boards[:, 3:])
-    shift = (jittered[:, 1] - 100.0).std().item()
-    assert 1.0 < shift < 3.0
+    shift_in_pixels = ((jittered[:, 1] - 0.1) * PIXELS_PER_WORLD_UNIT).std().item()
+    assert 2.0 < shift_in_pixels < 4.0
     assert not torch.equal(jittered[:, 2], boards[:, 2])
