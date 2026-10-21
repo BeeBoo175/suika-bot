@@ -18,7 +18,7 @@ import numpy as np
 
 from suika_learner.env_pool import EnvPool
 from suika_learner.expert_data import DEFAULT_COLUMNS, ExpertData, default_dataset, load
-from suika_learner.heuristic_value import load_weights
+from suika_learner.heuristic_value import load_board_value
 from suika_learner.log import Log
 from suika_learner.model import load_network, pick_device
 from suika_learner.play_check import GameRecord, play
@@ -80,9 +80,9 @@ def main() -> None:
     )
     parser.add_argument("--deep-ply2-k", type=int, default=3)
     parser.add_argument(
-        "--heuristic-weights",
+        "--board-value",
         type=Path,
-        help="score boards with this linear heuristic value instead of the network",
+        help="score boards with this saved board value (.json linear, .ubj boosted)",
     )
     parser.add_argument("--deep-ply3-k", type=int, default=3)
     parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
@@ -104,11 +104,7 @@ def main() -> None:
         deep_moves=args.deep_moves,
         deep_ply2_k=args.deep_ply2_k,
         deep_ply3_k=args.deep_ply3_k,
-        heuristic_weights=(
-            None
-            if args.heuristic_weights is None
-            else tuple(load_weights(args.heuristic_weights).tolist())
-        ),
+        board_value=None if args.board_value is None else load_board_value(args.board_value),
     )
     with EnvPool(args.workers, GAMES_PER_WORKER, network.layout.columns, log) as pool:
         policy = search_policy(pool, network, device, config)

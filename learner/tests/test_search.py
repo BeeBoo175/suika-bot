@@ -296,12 +296,14 @@ def test_heuristic_value_replaces_the_network_value_and_depends_on_the_board():
 
 
 def test_search_with_the_heuristic_value_plays_legal_moves():
-    from suika_learner.heuristic_value import FEATURE_NAMES
+    from suika_learner.heuristic_value import FEATURE_NAMES, linear_board_value
 
     torch.manual_seed(0)
     network = PolicyValueNet(LAYOUT).eval()
     config = SearchConfig(
-        top_k=4, ply2_top_k=2, heuristic_weights=tuple([0.5] + [0.0] * (len(FEATURE_NAMES) - 1))
+        top_k=4,
+        ply2_top_k=2,
+        board_value=linear_board_value(np.array([0.5] + [0.0] * (len(FEATURE_NAMES) - 1))),
     )
     with EnvPool(workers=1, games_per_worker=2, columns=8, log=Log(echo=False)) as pool:
         observations = pool.reset([0, 1], [3, 4])
@@ -309,3 +311,37 @@ def test_search_with_the_heuristic_value_plays_legal_moves():
         actions = policy(observations)
 
     assert ((actions >= 0) & (actions < LAYOUT.columns)).all()
+
+
+def test_extended_features_count_every_tier_and_the_column_profile():
+    from suika_learner.heuristic_value import FEATURE_NAMES, TIERS, extended_features
+
+    boards = np.zeros((1, LAYOUT.observation_size), dtype=np.float32)
+    boards[0, 0:3] = [3.0, 0.1, 0.35]
+    boards[0, 3:6] = [3.0, 0.2, 0.35]
+
+    features = extended_features(boards, LAYOUT)
+
+    assert features.shape == (1, len(FEATURE_NAMES) + TIERS + 8)
+    assert features[0, len(FEATURE_NAMES) + 2] == 2.0
+
+
+def test_a_boosted_board_value_scores_boards_through_the_fitted_model():
+    xgboost = pytest.importorskip("xgboost")
+    from suika_learner.heuristic_value import boosted_board_value, extended_features
+
+    rng = np.random.default_rng(0)
+    boards = np.zeros((64, LAYOUT.observation_size), dtype=np.float32)
+    boards[:, 0] = rng.integers(1, 6, 64)
+    boards[:, 1] = 0.1
+    boards[:, 2] = 0.3
+    features = extended_features(boards, LAYOUT)
+    booster = xgboost.train(
+        {"max_depth": 2},
+        xgboost.DMatrix(features, label=boards[:, 0] * 2.0),
+        num_boost_round=20,
+    )
+
+    values = boosted_board_value(booster)(boards, LAYOUT)
+
+    assert np.corrcoef(values, boards[:, 0])[0, 1] > 0.9
