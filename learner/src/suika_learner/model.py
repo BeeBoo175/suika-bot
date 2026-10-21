@@ -85,6 +85,8 @@ class NetworkConfig:
     value_stages: int = 1
     # An extra head, used only in training, that predicts whether a watermelon forms soon.
     melon_head: bool = False
+    # Outputs of a training-only head for planning targets (see expert_labels.py); 0 for none.
+    aux_dim: int = 0
 
 
 class ColumnInteractionHead(nn.Module):
@@ -204,6 +206,9 @@ class PolicyValueNet(nn.Module):
             nn.init.zeros_(self.stage_value.weight)
             nn.init.zeros_(self.stage_value.bias)
         self.melon: nn.Linear | None = nn.Linear(config.hidden, 1) if config.melon_head else None
+        self.aux: nn.Linear | None = (
+            nn.Linear(config.hidden, config.aux_dim) if config.aux_dim > 0 else None
+        )
 
     def _encode_board(
         self, rows: torch.Tensor
@@ -340,6 +345,15 @@ class PolicyValueNet(nn.Module):
             raise ValueError("this network has no watermelon head")
         logits, values, features = self._forward_heads(rows)
         return logits, values, self.melon(features).squeeze(-1)
+
+    def forward_with_aux(
+        self, rows: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Like `forward`, plus the planning-target outputs [B, aux_dim]."""
+        if self.aux is None:
+            raise ValueError("this network has no planning-target head")
+        logits, values, features = self._forward_heads(rows)
+        return logits, values, self.aux(features)
 
     def _forward_heads(self, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         (

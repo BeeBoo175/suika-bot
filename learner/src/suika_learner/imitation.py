@@ -28,6 +28,7 @@ from suika_learner.expert_data import (
     mirrored,
 )
 from suika_learner.expert_games import MODES, games_for_mode, select_games, solo_game_ids
+from suika_learner.expert_labels import approach_window_rows, next_columns, soon_targets
 from suika_learner.log import Log
 from suika_learner.model import NetworkConfig, PolicyValueNet, pick_device, save_network
 from suika_learner.run_state import (
@@ -136,6 +137,8 @@ def evaluate(
 
 
 PIXELS_PER_WORLD_UNIT = 4500.0
+SOON_HORIZON = 60
+APPROACH_WINDOW = 100
 
 
 def jitter_fruit_positions(
@@ -158,6 +161,35 @@ def jitter_fruit_positions(
     return jittered
 
 
+def planning_loss(
+    aux: torch.Tensor,
+    chunk_labels: torch.Tensor | None,
+    soon_labels: torch.Tensor | None,
+    columns: int,
+) -> torch.Tensor:
+    """Cross entropy on the columns of the next drops plus logistic loss on the soon-events.
+
+    The first outputs score the next drops' columns, the last two the soon-events; labels of -1
+    are unknown and left out.
+    """
+    total = aux.new_zeros(())
+    offset = 0
+    if chunk_labels is not None:
+        steps = chunk_labels.shape[1]
+        chunk = aux[:, : steps * columns].reshape(len(aux), steps, columns)
+        total = total + nn.functional.cross_entropy(
+            chunk.reshape(-1, columns), chunk_labels.reshape(-1), ignore_index=-1
+        )
+        offset = steps * columns
+    if soon_labels is not None:
+        known = soon_labels >= 0
+        if known.any():
+            total = total + nn.functional.binary_cross_entropy_with_logits(
+                aux[:, offset : offset + 2][known], soon_labels[known]
+            )
+    return total
+
+
 def train(
     data: ExpertData,
     epochs: int,
@@ -170,6 +202,10 @@ def train(
     value_coef: float = 0.5,
     label_sigma: float = 0.0,
     jitter: float = 0.0,
+    aux_chunk: int = 0,
+    aux_soon: bool = False,
+    aux_weight: float = 0.3,
+    barrier_weight: float = 1.0,
     quality_weight: bool = False,
     weight_decay: float = 1e-4,
     ema_decay: float = 0.0,
@@ -194,10 +230,21 @@ def train(
     train_x = torch.from_numpy(np.concatenate([train_observations, flipped])).to(device)
     train_y = torch.from_numpy(np.concatenate([train_columns, flipped_columns])).to(device)
     drop_weights = np.where(train_drops >= 100, 1.5, 1.0).astype(np.float32)
+    if barrier_weight != 1.0:
+        approaching = approach_window_rows(data, APPROACH_WINDOW)[train_rows]
+        drop_weights = np.where(approaching, drop_weights * barrier_weight, drop_weights)
     if quality_weight:
         drop_weights = drop_weights * game_quality_weights(data, train_rows)
     raw_weights = np.concatenate([drop_weights, drop_weights])
     train_w = torch.from_numpy(raw_weights).to(device)
+    chunk_labels = soon_labels = None
+    if aux_chunk > 0:
+        future = next_columns(data, aux_chunk)[train_rows]
+        flipped_future = np.where(future >= 0, data.layout.columns - 1 - future, future)
+        chunk_labels = torch.from_numpy(np.concatenate([future, flipped_future])).to(device)
+    if aux_soon:
+        soon = soon_targets(data, SOON_HORIZON)[train_rows]
+        soon_labels = torch.from_numpy(np.concatenate([soon, soon])).to(device)
     held_x = torch.from_numpy(data.observations[held_rows]).to(device)
     held_y = torch.from_numpy(data.columns[held_rows]).to(device)
 
@@ -262,11 +309,21 @@ def train(
             batch_x = train_x[index]
             if jitter > 0.0:
                 batch_x = jitter_fruit_positions(batch_x, data.layout, jitter, generator)
-            logits, values = network(batch_x)
+            if chunk_labels is not None or soon_labels is not None:
+                logits, values, aux = network.forward_with_aux(batch_x)
+            else:
+                logits, values = network(batch_x)
             per_example = column_policy_loss(logits, train_y[index], label_sigma)
             weights = train_w[index]
             policy_loss = (per_example * weights).sum() / weights.sum().clamp(min=1e-5)
             loss = policy_loss
+            if chunk_labels is not None or soon_labels is not None:
+                loss = loss + aux_weight * planning_loss(
+                    aux,
+                    None if chunk_labels is None else chunk_labels[index],
+                    None if soon_labels is None else soon_labels[index],
+                    data.layout.columns,
+                )
             if train_v is not None:
                 value_loss = nn.functional.smooth_l1_loss(values, train_v[index])
                 loss = policy_loss + value_coef * value_loss
@@ -348,6 +405,24 @@ def main() -> None:
     parser.add_argument("--dropout", type=float, default=0.0)
     parser.add_argument("--label-sigma", type=float, default=0.0)
     parser.add_argument(
+        "--aux-chunk",
+        type=int,
+        default=0,
+        help="also predict the columns of this many following drops (a planning signal)",
+    )
+    parser.add_argument(
+        "--aux-soon",
+        action="store_true",
+        help="also predict whether a watermelon forms or a watermelon pair merges soon",
+    )
+    parser.add_argument("--aux-weight", type=float, default=0.3)
+    parser.add_argument(
+        "--barrier-weight",
+        type=float,
+        default=1.0,
+        help="weight of the drops in the stretch before a watermelon pair merges",
+    )
+    parser.add_argument(
         "--expert-games",
         choices=MODES,
         default="all",
@@ -398,6 +473,7 @@ def main() -> None:
         dropout=args.dropout,
         column_attn=args.column_attn,
         queue_in_encoder=args.queue_in_encoder,
+        aux_dim=args.aux_chunk * data.layout.columns + (2 if args.aux_soon else 0),
     )
     output = args.output or default_model()
     checkpoint_path = output.with_name(output.name + ".resume.pt")
@@ -415,6 +491,10 @@ def main() -> None:
             value_coef=args.value_coef,
             label_sigma=args.label_sigma,
             jitter=args.jitter,
+            aux_chunk=args.aux_chunk,
+            aux_soon=args.aux_soon,
+            aux_weight=args.aux_weight,
+            barrier_weight=args.barrier_weight,
             quality_weight=args.quality_weight,
             weight_decay=args.weight_decay,
             ema_decay=args.ema_decay,
