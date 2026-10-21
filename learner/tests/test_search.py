@@ -280,3 +280,32 @@ def test_three_drop_refinement_needs_the_two_drop_search():
     with EnvPool(workers=1, games_per_worker=1, columns=8, log=Log(echo=False)) as pool:
         with pytest.raises(ValueError, match="two-drop"):
             search_policy(pool, network, torch.device("cpu"), SearchConfig(deep_moves=1))
+
+
+def test_heuristic_value_replaces_the_network_value_and_depends_on_the_board():
+    from suika_learner.heuristic_value import FEATURE_NAMES, heuristic_values
+
+    boards = np.zeros((2, LAYOUT.observation_size), dtype=np.float32)
+    boards[1, 0:3] = [5.0, 0.1, 0.3]
+    weights = np.arange(1.0, len(FEATURE_NAMES) + 1.0)
+
+    values = heuristic_values(boards, LAYOUT, weights)
+
+    assert values.shape == (2,)
+    assert values[0] != values[1]
+
+
+def test_search_with_the_heuristic_value_plays_legal_moves():
+    from suika_learner.heuristic_value import FEATURE_NAMES
+
+    torch.manual_seed(0)
+    network = PolicyValueNet(LAYOUT).eval()
+    config = SearchConfig(
+        top_k=4, ply2_top_k=2, heuristic_weights=tuple([0.5] + [0.0] * (len(FEATURE_NAMES) - 1))
+    )
+    with EnvPool(workers=1, games_per_worker=2, columns=8, log=Log(echo=False)) as pool:
+        observations = pool.reset([0, 1], [3, 4])
+        policy = search_policy(pool, network, torch.device("cpu"), config)
+        actions = policy(observations)
+
+    assert ((actions >= 0) & (actions < LAYOUT.columns)).all()

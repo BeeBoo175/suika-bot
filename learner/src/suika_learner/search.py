@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from suika_learner.env_pool import EnvPool, Probe2Batch
+from suika_learner.heuristic_value import heuristic_values
 from suika_learner.model import WATERMELON_TYPE, PolicyValueNet
 from suika_learner.rollout import RewardConfig
 from suika_learner.transitions import mirrored_rows
@@ -48,6 +49,8 @@ class SearchConfig:
     deep_ply3_k: int = 3
     deep_on_watermelon: bool = True
     deep_fruit_count: int = 0
+    # Weights of a linear board value (heuristic_value.py) used instead of the network's value head.
+    heuristic_weights: tuple[float, ...] | None = None
 
 
 def _bag_expected_values(
@@ -59,6 +62,7 @@ def _bag_expected_values(
     dead_mask: np.ndarray | None = None,
     risk_aversion: float = 0.0,
     mirror_values: bool = False,
+    heuristic_weights: tuple[float, ...] | None = None,
 ) -> np.ndarray:
     """Computes E_{fruit ~ bag}[V(s')] for [..., obs_size] without peeking at future RNG.
 
@@ -103,6 +107,29 @@ def _bag_expected_values(
 
     active_flat = active.reshape(-1)
     active_obs = expanded.reshape(-1, obs_size)[active_flat]
+    if heuristic_weights is not None:
+        active_vals = heuristic_values(active_obs, layout, np.asarray(heuristic_weights))
+    else:
+        active_vals = _network_values(network, active_obs, device, use_bf16, mirror_values, layout)
+    values = np.zeros(count * bag_types, dtype=np.float32)
+    values[active_flat] = active_vals
+    per_draw = values.reshape(count, bag_types)
+    expected = (per_draw * weights).sum(axis=1)
+    if risk_aversion > 0.0:
+        worst = np.where(active, per_draw, np.inf).min(axis=1)
+        worst = np.where(np.isinf(worst), 0.0, worst)
+        expected = (1.0 - risk_aversion) * expected + risk_aversion * worst
+    return expected.reshape(leading_shape)
+
+
+def _network_values(
+    network: PolicyValueNet,
+    active_obs: np.ndarray,
+    device: torch.device,
+    use_bf16: bool,
+    mirror_values: bool,
+    layout,
+) -> np.ndarray:
     # Large pools put thousands of boards through the network at once; chunking keeps the GPU's
     # activation memory small (the answers are the same) so a run leaves room for other programs.
     chunks = []
@@ -124,15 +151,7 @@ def _bag_expected_values(
             chunks.append(chunk_values.cpu().numpy())
     active_vals = np.concatenate(chunks)
 
-    values = np.zeros(count * bag_types, dtype=np.float32)
-    values[active_flat] = active_vals
-    per_draw = values.reshape(count, bag_types)
-    expected = (per_draw * weights).sum(axis=1)
-    if risk_aversion > 0.0:
-        worst = np.where(active, per_draw, np.inf).min(axis=1)
-        worst = np.where(np.isinf(worst), 0.0, worst)
-        expected = (1.0 - risk_aversion) * expected + risk_aversion * worst
-    return expected.reshape(leading_shape)
+    return active_vals
 
 
 def _step_reward(
@@ -254,6 +273,7 @@ def _deepen_critical_games(
         dead_mask=probed3.died,
         risk_aversion=config.risk_aversion,
         mirror_values=config.mirror_values,
+        heuristic_weights=config.heuristic_weights,
     )
     r3 = _step_reward(probed3.score_gain, probed3.fruit_count, reward)
     q3 = np.where(probed3.died, DEAD_SCORE, r3 + reward.discount * leaf_values)
@@ -319,6 +339,7 @@ def search_policy_with_targets(
                 dead_mask=probed1.died,
                 risk_aversion=config.risk_aversion,
                 mirror_values=config.mirror_values,
+                heuristic_weights=config.heuristic_weights,
             )
             q1 = r1 + reward.discount * expected_v + config.prior_weight * priors
             q1 = np.where(probed1.died, DEAD_SCORE + config.prior_weight * priors, q1)
@@ -343,6 +364,7 @@ def search_policy_with_targets(
                 dead_mask=dead_branch,
                 risk_aversion=config.risk_aversion,
                 mirror_values=config.mirror_values,
+                heuristic_weights=config.heuristic_weights,
             )
             r2 = _step_reward(probed2.score_gain, probed2.fruit_count, reward)
             q2 = (
