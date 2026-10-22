@@ -232,3 +232,37 @@ def test_the_warm_up_can_be_proved_against_other_runs_than_the_distillation():
     distill_reference = value_after(stages[3].arguments, "--gate-reference")
     assert warm_reference.endswith("warm-x-warm")
     assert distill_reference.count("-distill") == 2
+
+
+def test_the_relabelled_pipeline_imitates_twice_with_the_search_scores_in_between():
+    stages = build_stages("variant", 3, relabel=True)
+
+    assert [stage.name for stage in stages] == [
+        "expert data",
+        "imitation (plain)",
+        "relabel",
+        "imitation",
+        "warm-up",
+        "distillation",
+    ]
+    plain, relabelling, blended, warm_up = stages[1], stages[2], stages[3], stages[4]
+    assert value_after(relabelling.arguments, "--model") == str(plain.output)
+    assert value_after(blended.arguments, "--search-targets") == value_after(
+        relabelling.arguments, "--output"
+    )
+    assert value_after(blended.arguments, "--search-blend") == "0.5"
+    assert value_after(warm_up.arguments, "--init") == str(blended.output)
+
+
+def test_the_default_pipeline_has_no_relabelling_and_settings_reach_the_blended_imitation():
+    plain_run = build_stages("variant", 3)
+    relabelled = build_stages("variant", 3, parse_settings(["imitation:--epochs=7"]), relabel=True)
+
+    assert [stage.name for stage in plain_run] == [
+        "expert data",
+        "imitation",
+        "warm-up",
+        "distillation",
+    ]
+    assert value_after(relabelled[3].arguments, "--epochs") == "7"
+    assert value_after(relabelled[1].arguments, "--epochs") == "10"

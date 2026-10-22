@@ -25,6 +25,7 @@ from suika_learner.search import SearchConfig, search_policy_with_targets
 from suika_learner.starts import board_from_row
 
 SOURCE = "relabel"
+FINISHED_FILE = "finished.txt"
 SHARD_ROWS = 8192
 SEED_TABLE_SIZE = 200_000
 TARGET_TEMPERATURE = 0.05
@@ -145,6 +146,7 @@ def main() -> None:
             targets = relabel_rows(rows, data, network, pool, device, seed_table, generator)
             np.save(path, targets.astype(np.float16))
             log.info(SOURCE, f"shard {index} saved ({len(rows)} boards)")
+    (args.output / FINISHED_FILE).write_text("finished" + chr(10), encoding="utf-8")
     log.info(SOURCE, "finished")
 
 

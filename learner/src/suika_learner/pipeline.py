@@ -155,6 +155,9 @@ def pause_path(name: str) -> Path:
 # Rounds of grace and of proof per stage: a variant is judged against its reference between them.
 GATE_ROUNDS = {"warm": (15, 30), "distill": (30, 60)}
 STAGE_KEYS = ("imitation", "warm", "distill")
+STAGE_NAMES = {"imitation": "imitation", "warm": "warm-up", "distill": "distillation"}
+RELABEL_BLEND = 0.5
+RELABEL_FINISHED_FILE = "finished.txt"
 # A variant whose paired difference at the grace round is not above this stops there, for the
 # hardware time of its second half is better spent on the next idea.
 FUTILE_BELOW = 0.0
@@ -189,8 +192,13 @@ def build_stages(
     settings: dict[str, dict[str, str]] | None = None,
     reference: str | None = None,
     warm_reference: str | None = None,
+    relabel: bool = False,
 ) -> list[Stage]:
-    """The four stages of the run `name`; pure, so the whole recipe can be read and tested.
+    """The stages of the run `name`; pure, so the whole recipe can be read and tested.
+
+    With `relabel` the imitation runs twice: a plain imitation, then the search scores of that
+    network for every recorded board (the relabel stage), then the imitation again on a blend of
+    the expert's move and those scores. The later stages start from the second network.
 
     `settings` are experiment overrides per stage key; a run that uses them is a variant, and a
     variant is adopted only by moving its values into the constants above.
@@ -201,14 +209,43 @@ def build_stages(
     distill_run = f"{name}-distill"
     warm_up_best = RUNS_DIR / warm_up_run / BEST_FILE
     pausing = ("--pause-file", str(pause_path(name)))
+    plain = MODELS_DIR / f"{name}-imitation-plain.pt"
+    relabelled = RUNS_DIR / f"{name}-relabel"
+    imitation_arguments = (
+        *IMITATION_ARGUMENTS,
+        "--seed",
+        str(seed),
+        "--output",
+        str(imitation),
+        *pausing,
+    )
+    if relabel:
+        first_imitation = Stage(
+            "imitation (plain)",
+            "suika_learner.imitation",
+            (*IMITATION_ARGUMENTS, "--seed", str(seed), "--output", str(plain), *pausing),
+            plain,
+        )
+        relabelling = Stage(
+            "relabel",
+            "suika_learner.relabel_expert",
+            ("--model", str(plain), "--output", str(relabelled)),
+            relabelled / RELABEL_FINISHED_FILE,
+        )
+        imitation_arguments = (
+            *imitation_arguments,
+            "--search-targets",
+            str(relabelled),
+            "--search-blend",
+            str(RELABEL_BLEND),
+        )
+        imitation_stages = [first_imitation, relabelling]
+    else:
+        imitation_stages = []
     stages = [
         Stage("expert data", "suika_learner.expert_data", (), dataset),
-        Stage(
-            "imitation",
-            "suika_learner.imitation",
-            (*IMITATION_ARGUMENTS, "--seed", str(seed), "--output", str(imitation), *pausing),
-            imitation,
-        ),
+        *imitation_stages,
+        Stage("imitation", "suika_learner.imitation", imitation_arguments, imitation),
         Stage(
             "warm-up",
             "suika_learner.afterstate",
@@ -247,10 +284,11 @@ def build_stages(
 
 
 def apply_settings(stages: list[Stage], settings: dict[str, dict[str, str]]) -> list[Stage]:
-    """Applies per-stage-key overrides to the three trainable stages after the expert data."""
-    updated = [stages[0]]
-    for key, stage in zip(STAGE_KEYS, stages[1:], strict=True):
-        overrides = settings.get(key)
+    """Applies per-stage-key overrides to the imitation, warm-up and distillation stages."""
+    keys = {"imitation": "imitation", "warm-up": "warm", "distillation": "distill"}
+    updated = []
+    for stage in stages:
+        overrides = settings.get(keys.get(stage.name, ""))
         if overrides:
             stage = replace(stage, arguments=with_overrides(stage.arguments, overrides))
         updated.append(stage)
@@ -341,6 +379,12 @@ def main() -> None:
         help="finished runs the warm-up is proved against instead of --reference, when the "
         "reference runs' warm-ups recorded no tests",
     )
+    parser.add_argument(
+        "--relabel",
+        action="store_true",
+        help="imitate twice: plain, then on a blend of the expert's move and the search scores "
+        "that the plain network gives every recorded board",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print the commands and stop")
     parser.add_argument(
         "--pause",
@@ -357,9 +401,15 @@ def main() -> None:
     pause_file.unlink(missing_ok=True)
     log = Log(RUNS_DIR / f"{args.name}-pipeline.log")
     stages = build_stages(
-        args.name, args.seed, parse_settings(args.set), args.reference, args.warm_reference
+        args.name,
+        args.seed,
+        parse_settings(args.set),
+        args.reference,
+        args.warm_reference,
+        args.relabel,
     )
-    last = {"imitation": 2, "warm": 3, "distill": 4}[args.until]
+    names = [stage.name for stage in stages]
+    last = names.index(STAGE_NAMES[args.until]) + 1
     run_stages(stages[:last], log, args.dry_run, pause_file)
     log.info(
         SOURCE, f"done after the {args.until} stage; the final model is {final_model(args.name)}"
