@@ -3,7 +3,7 @@
 Writes one JSON line per game (the same fields as the barrier suite) and prints the share of games
 that pass the second-watermelon barrier, the mean score and the time per game, so the cost of an
 ensemble can be read next to its strength.
-Usage: cd learner; uv run python -m suika_learner.ensemble_play --models a.pt b.pt --output out.jsonl
+Usage: cd learner; uv run python -m suika_learner.ensemble_play --models a.pt b.pt --output o.jsonl
 """
 
 from __future__ import annotations
