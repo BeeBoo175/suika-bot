@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import torch
 
-from suika_learner.model import PolicyValueNet
+from suika_learner.model import WATERMELON_TYPE, PolicyValueNet
 
 
 class EnsembleNet:
@@ -29,3 +29,41 @@ class EnsembleNet:
         outputs = [n(rows) for n in self.networks]
         logits = torch.stack([torch.log_softmax(o[0].float(), dim=-1) for o in outputs]).mean(dim=0)
         return logits, torch.stack([o[1] for o in outputs]).mean(dim=0)
+
+
+class LateEnsembleNet(EnsembleNet):
+    """The first network alone until a watermelon is on the board, the average of all after.
+
+    The ensemble's gain comes from the stage after the first watermelon, so the other networks
+    only run for the boards that hold one; the rest cost a single network.
+    """
+
+    def _holds_watermelon(self, rows: torch.Tensor) -> torch.Tensor:
+        layout = self.layout
+        tail = layout.max_fruits * layout.fruit_fields
+        types = rows[:, :tail].reshape(len(rows), layout.max_fruits, layout.fruit_fields)[:, :, 0]
+        return (types == WATERMELON_TYPE).any(dim=1)
+
+    def forward_value(self, rows: torch.Tensor) -> torch.Tensor:
+        values = self.networks[0].forward_value(rows)
+        late = self._holds_watermelon(rows)
+        if late.any():
+            others = [n.forward_value(rows[late]) for n in self.networks[1:]]
+            values = values.clone()
+            values[late] = (values[late] + torch.stack(others).sum(dim=0)) / len(self.networks)
+        return values
+
+    def __call__(self, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        logits, values = self.networks[0](rows)
+        logits = torch.log_softmax(logits.float(), dim=-1)
+        late = self._holds_watermelon(rows)
+        if not late.any():
+            return logits, values
+        outputs = [n(rows[late]) for n in self.networks[1:]]
+        late_logits = [torch.log_softmax(o[0].float(), dim=-1) for o in outputs]
+        count = len(self.networks)
+        logits = logits.clone()
+        values = values.clone()
+        logits[late] = (logits[late] + torch.stack(late_logits).sum(dim=0)) / count
+        values[late] = (values[late] + torch.stack([o[1] for o in outputs]).sum(dim=0)) / count
+        return logits, values
