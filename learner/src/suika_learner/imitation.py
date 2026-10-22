@@ -40,6 +40,7 @@ from suika_learner.run_state import (
     training_settings,
     write_checkpoint,
 )
+from suika_learner.synthetic_games import add_synthetic_games, load_shards
 
 SOURCE = "imitate"
 HELD_OUT_SHARE = 0.2
@@ -447,6 +448,11 @@ def main() -> None:
     )
     parser.add_argument("--aux-weight", type=float, default=0.3)
     parser.add_argument(
+        "--synthetic",
+        type=Path,
+        help="directory of won self-play games (synthetic_games.py) added to the expert games",
+    )
+    parser.add_argument(
         "--search-targets",
         type=Path,
         help="directory of search scores for every recorded board (relabel_expert.py)",
@@ -509,6 +515,10 @@ def main() -> None:
     )
     held_pool = solo_game_ids(data) if args.held_out_solo or args.expert_games == "solo" else None
     data = select_games(data, games_for_mode(data, args.expert_games))
+    if args.synthetic is not None:
+        data, search_targets = add_synthetic_games(
+            data, search_targets, load_shards(args.synthetic)
+        )
     config = NetworkConfig(
         width=args.width,
         layers=args.layers,
