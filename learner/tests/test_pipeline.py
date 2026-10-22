@@ -223,3 +223,12 @@ def test_a_promoted_run_is_not_a_rejection(tmp_path: Path):
     )
 
     assert pipeline.rejection(Stage("d", "m", (), run_dir / "finished.txt")) is None
+
+
+def test_the_warm_up_can_be_proved_against_other_runs_than_the_distillation():
+    stages = build_stages("variant", 0, reference="ref-a,ref-b", warm_reference="warm-x")
+
+    warm_reference = value_after(stages[2].arguments, "--gate-reference")
+    distill_reference = value_after(stages[3].arguments, "--gate-reference")
+    assert warm_reference.endswith("warm-x-warm")
+    assert distill_reference.count("-distill") == 2

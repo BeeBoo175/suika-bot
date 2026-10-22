@@ -160,16 +160,20 @@ STAGE_KEYS = ("imitation", "warm", "distill")
 FUTILE_BELOW = 0.0
 
 
-def gate_settings(reference: str | None) -> dict[str, dict[str, str]]:
+def gate_settings(
+    reference: str | None, warm_reference: str | None = None
+) -> dict[str, dict[str, str]]:
     """Overrides that make the warm-up and distillation compare themselves with the stages of the
     finished run `reference` (several, comma-separated, are averaged) and stop when they do not
-    prove themselves."""
+    prove themselves. The warm-up can use other references, for runs whose reference warm-ups
+    left no tests."""
     if reference is None:
         return {}
+    references = {"warm": warm_reference or reference, "distill": reference}
     return {
         key: {
             "--gate-reference": ",".join(
-                str(RUNS_DIR / f"{name}-{key}") for name in reference.split(",")
+                str(RUNS_DIR / f"{name}-{key}") for name in references[key].split(",")
             ),
             "--gate-grace": str(grace),
             "--gate-cap": str(cap),
@@ -184,6 +188,7 @@ def build_stages(
     seed: int,
     settings: dict[str, dict[str, str]] | None = None,
     reference: str | None = None,
+    warm_reference: str | None = None,
 ) -> list[Stage]:
     """The four stages of the run `name`; pure, so the whole recipe can be read and tested.
 
@@ -235,7 +240,7 @@ def build_stages(
             RUNS_DIR / distill_run / FINISHED_FILE,
         ),
     ]
-    merged = {key: dict(values) for key, values in gate_settings(reference).items()}
+    merged = {key: dict(values) for key, values in gate_settings(reference, warm_reference).items()}
     for key, values in (settings or {}).items():
         merged.setdefault(key, {}).update(values)
     return apply_settings(stages, merged)
@@ -331,6 +336,11 @@ def main() -> None:
         help="name of a finished pipeline run to prove this one against; the warm-up and "
         "distillation stop themselves when clearly worse or not clearly better by the cap round",
     )
+    parser.add_argument(
+        "--warm-reference",
+        help="finished runs the warm-up is proved against instead of --reference, when the "
+        "reference runs' warm-ups recorded no tests",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print the commands and stop")
     parser.add_argument(
         "--pause",
@@ -346,7 +356,9 @@ def main() -> None:
         return
     pause_file.unlink(missing_ok=True)
     log = Log(RUNS_DIR / f"{args.name}-pipeline.log")
-    stages = build_stages(args.name, args.seed, parse_settings(args.set), args.reference)
+    stages = build_stages(
+        args.name, args.seed, parse_settings(args.set), args.reference, args.warm_reference
+    )
     last = {"imitation": 2, "warm": 3, "distill": 4}[args.until]
     run_stages(stages[:last], log, args.dry_run, pause_file)
     log.info(
