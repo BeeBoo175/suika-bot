@@ -50,7 +50,8 @@ class LateEnsembleNet(EnsembleNet):
         if late.any():
             others = [n.forward_value(rows[late]) for n in self.networks[1:]]
             values = values.clone()
-            values[late] = (values[late] + torch.stack(others).sum(dim=0)) / len(self.networks)
+            mean = (values[late] + torch.stack(others).sum(dim=0)) / len(self.networks)
+            values[late] = mean.to(values.dtype)
         return values
 
     def __call__(self, rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -64,6 +65,8 @@ class LateEnsembleNet(EnsembleNet):
         count = len(self.networks)
         logits = logits.clone()
         values = values.clone()
-        logits[late] = (logits[late] + torch.stack(late_logits).sum(dim=0)) / count
-        values[late] = (values[late] + torch.stack([o[1] for o in outputs]).sum(dim=0)) / count
+        mean_logits = (logits[late] + torch.stack(late_logits).sum(dim=0)) / count
+        mean_values = (values[late] + torch.stack([o[1] for o in outputs]).sum(dim=0)) / count
+        logits[late] = mean_logits.to(logits.dtype)
+        values[late] = mean_values.to(values.dtype)
         return logits, values

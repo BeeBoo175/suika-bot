@@ -50,3 +50,16 @@ def test_the_late_ensemble_averages_the_policies_only_on_boards_with_a_watermelo
     assert torch.allclose(late_logits[0], single_logits[0], atol=1e-5)
     assert torch.allclose(late_logits[1], full_logits[1], atol=1e-5)
     assert torch.allclose(late_values[1], full_values[1], atol=1e-5)
+
+
+def test_the_late_ensemble_works_under_mixed_precision():
+    members = networks()
+    rows = two_boards()
+
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        values = LateEnsembleNet(members).forward_value(rows)
+        logits, policy_values = LateEnsembleNet(members)(rows)
+
+    assert values.shape == (2,)
+    assert logits.shape == (2, LAYOUT.columns)
+    assert policy_values.shape == (2,)
