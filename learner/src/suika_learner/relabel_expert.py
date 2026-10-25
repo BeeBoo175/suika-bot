@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from suika_learner.ensemble_net import EnsembleNet
 from suika_learner.env_pool import EnvPool
 from suika_learner.expert_data import DEFAULT_COLUMNS, ExpertData, default_dataset, load
 from suika_learner.log import Log
@@ -62,7 +63,7 @@ def held_and_next(rows: np.ndarray, data: ExpertData) -> list[tuple[int, int]]:
 def relabel_rows(
     rows: np.ndarray,
     data: ExpertData,
-    network: PolicyValueNet,
+    network: PolicyValueNet | EnsembleNet,
     pool: EnvPool,
     device: torch.device,
     seed_table: dict[tuple[int, int], np.ndarray],
@@ -124,7 +125,13 @@ def load_search_targets(directory: Path, rows: int, columns: int) -> np.ndarray:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument(
+        "--model",
+        type=Path,
+        nargs="+",
+        required=True,
+        help="the teacher network, or several whose values and policies are averaged",
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rows", type=int, default=0, help="only the first rows (0 = all)")
     parser.add_argument("--workers", type=int, default=22)
@@ -132,7 +139,8 @@ def main() -> None:
     log = Log(args.output / "relabel.log")
     args.output.mkdir(parents=True, exist_ok=True)
     device = pick_device()
-    network = load_network(args.model, device)
+    networks = [load_network(path, device) for path in args.model]
+    network = networks[0] if len(networks) == 1 else EnsembleNet(networks)
     data = load(default_dataset(DEFAULT_COLUMNS))
     total = args.rows or len(data.observations)
     seed_table = seeds_by_first_two_fruit()
