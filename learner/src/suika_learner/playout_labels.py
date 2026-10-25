@@ -61,7 +61,14 @@ def separation(shares: np.ndarray, chosen: np.ndarray) -> dict[str, float]:
 
 
 def run_playouts(
-    boards: np.ndarray, columns: np.ndarray, pool: EnvPool, policy, layout, generator, log: Log
+    boards: np.ndarray,
+    columns: np.ndarray,
+    pool: EnvPool,
+    policy,
+    layout,
+    generator,
+    log: Log,
+    playouts: int = PLAYOUTS,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Successes and playout counts [boards, candidates] for every board and first column."""
     seed_table = seeds_by_first_two_fruit()
@@ -71,7 +78,7 @@ def run_playouts(
         (b, c, k)
         for b in range(len(boards))
         for c in range(columns.shape[1])
-        for k in range(PLAYOUTS)
+        for k in range(playouts)
     )
     wins = np.zeros(columns.shape, dtype=np.int64)
     plays = np.zeros(columns.shape, dtype=np.int64)
@@ -127,8 +134,16 @@ def run_playouts(
                 start(slot)
                 if current[slot] is None:
                     active -= 1
-        log.info(SOURCE, f"{int(plays.sum())}/{plays.size * PLAYOUTS} playouts")
+        log.info(SOURCE, f"{int(plays.sum())}/{plays.size * playouts} playouts")
     return wins, plays
+
+
+def informative_boards(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Boards (and their candidate columns) of an earlier labelling whose pooled share is mixed."""
+    earlier = np.load(path)
+    pooled = (earlier["shares"] * earlier["plays"]).sum(axis=1) / earlier["plays"].sum(axis=1)
+    keep = (pooled > 0.05) & (pooled < 0.95)
+    return earlier["boards"][keep], earlier["columns"][keep]
 
 
 def load_boards(path: Path | None, limit: int, layout_data) -> np.ndarray:
@@ -150,19 +165,31 @@ def main() -> None:
     parser.add_argument("--traced", type=Path, help="traced-boards.npz of behavior_gap.py")
     parser.add_argument("--boards", type=int, default=100, help="boards from each source")
     parser.add_argument("--workers", type=int, default=22)
+    parser.add_argument("--playouts", type=int, default=PLAYOUTS, help="playouts per first move")
+    parser.add_argument(
+        "--resample",
+        type=Path,
+        help="labels of an earlier run; only its boards whose success share was neither near 0 "
+        "nor near 1 are played again, with the same candidate columns",
+    )
     args = parser.parse_args()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     log = Log(args.output.with_suffix(".log"))
     device = pick_device()
     network = load_network(args.model, device)
     data = load(default_dataset(DEFAULT_COLUMNS))
-    boards = load_boards(args.traced, args.boards, data)
-    columns = candidate_columns(network, boards, device, CANDIDATES)
+    if args.resample is not None:
+        boards, columns = informative_boards(args.resample)
+    else:
+        boards = load_boards(args.traced, args.boards, data)
+        columns = candidate_columns(network, boards, device, CANDIDATES)
     config = SearchConfig(top_k=4, ply2_top_k=0, exact_planning=True, reward=RewardConfig())
     generator = np.random.default_rng(1)
     with EnvPool(args.workers, 2, network.layout.columns, log) as pool:
         policy = search_policy(pool, network, device, config)
-        wins, plays = run_playouts(boards, columns, pool, policy, network.layout, generator, log)
+        wins, plays = run_playouts(
+            boards, columns, pool, policy, network.layout, generator, log, args.playouts
+        )
     shares = wins / np.maximum(plays, 1)
     np.savez_compressed(args.output, boards=boards, columns=columns, shares=shares, plays=plays)
     summary = separation(shares, np.zeros(len(shares), dtype=np.int64))

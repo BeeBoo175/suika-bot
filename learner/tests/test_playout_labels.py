@@ -35,3 +35,22 @@ def test_candidate_columns_are_distinct_and_ranked_best_first():
     with torch.no_grad():
         logits, _ = network(torch.from_numpy(rows))
     assert columns[0, 0] == int(logits[0].argmax())
+
+
+def test_only_boards_with_a_mixed_success_share_are_played_again(tmp_path):
+    from suika_learner.playout_labels import informative_boards
+
+    shares = np.array([[0.0, 0.0], [0.5, 0.25], [1.0, 1.0]])
+    plays = np.full((3, 2), 12)
+    np.savez(
+        tmp_path / "labels.npz",
+        boards=np.arange(3)[:, None] * np.ones((3, 4), dtype=np.float32),
+        columns=np.array([[1, 2], [3, 4], [5, 6]]),
+        shares=shares,
+        plays=plays,
+    )
+
+    boards, columns = informative_boards(tmp_path / "labels.npz")
+
+    assert boards.shape == (1, 4)
+    assert columns.tolist() == [[3, 4]]
