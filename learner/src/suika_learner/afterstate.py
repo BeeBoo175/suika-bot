@@ -85,6 +85,7 @@ from suika_learner.transitions import (
     with_melon_labels,
 )
 from suika_learner.weight_average import blend_into, scheduled_learning_rate
+from suika_learner.weight_choice import KEEP_BEST, KEEP_CHOICES, KEEP_FINAL, judge_test, plateaued
 
 SOURCE = "afterstate"
 # Written only when a run ends normally; `best.pt` exists from round 0 and cannot show completion.
@@ -558,6 +559,14 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument("--eval-seeds", type=int, default=64)
     parser.add_argument("--patience", type=int, default=4)
     parser.add_argument(
+        "--keep-weights",
+        choices=KEEP_CHOICES,
+        default=KEEP_BEST,
+        help="best: keep the weights of the best in-run test and stop after --patience tests "
+        "without gain; final: train every round, keep the last weights, and use the tests only "
+        "to chart progress (they are too noisy to pick a winner)",
+    )
+    parser.add_argument(
         "--min-gain",
         type=float,
         default=2.0,
@@ -585,6 +594,15 @@ def _empty_learner_stats() -> dict:
         "vMean": nan,
         "melonLoss": nan,
     }
+
+
+def _test_outcome(args: argparse.Namespace, improved: bool, no_gain: int) -> str:
+    """The end of a test's log line: what the test did to the kept weights."""
+    if args.keep_weights == KEEP_FINAL:
+        return "; the final weights are kept"
+    if improved:
+        return "; NEW BEST saved"
+    return f"; no gain {no_gain}/{args.patience}"
 
 
 def _search_tag(cfg: SearchConfig) -> str:
@@ -879,22 +897,20 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
                 test = _eval_record(r, eval_seeds, recs)
                 append_test(run_dir, test)
                 test_value = consistency_value(test)
-                improved = test_value > best_mean + args.min_gain
+                improved, best_mean, no_gain = judge_test(
+                    args.keep_weights, test_value, best_mean, no_gain, args.min_gain
+                )
                 if improved:
-                    best_mean = test_value
-                    no_gain = 0
                     save_network(
                         reported,
                         run_dir / BEST_FILE,
                         {"round": r, "evalMean": float(np.mean(test.drops)), "td": asdict(td_cfg)},
                     )
-                else:
-                    no_gain += 1
                 live_view.record_evaluation(r, summarise(recs, len(eval_seeds)), improved, no_gain)
                 log.info(
                     SOURCE,
                     describe(f"round {r} ({search_tag})", recs)
-                    + ("; NEW BEST saved" if improved else f"; no gain {no_gain}/{args.patience}"),
+                    + _test_outcome(args, improved, no_gain),
                 )
                 seeds = list(range(next_seed, next_seed + pool.size))
                 next_seed += pool.size
@@ -917,7 +933,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
                         break
                     if promoted:
                         write_verdict(run_dir, verdict)
-                if no_gain >= args.patience:
+                if plateaued(args.keep_weights, no_gain, args.patience):
                     stop_reason = f"plateau ({no_gain} evals without gain)"
                     break
             if args.checkpoint_every > 0 and r % args.checkpoint_every == 0:
@@ -933,11 +949,20 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
         live_view.record_stop("paused", last_round)
         log.info(SOURCE, f"paused before round {last_round}; run the same command to resume")
         return True
+    if args.keep_weights == KEEP_FINAL and not stop_reason.startswith("rejected"):
+        # The learner's newest weights, which include the updates of the last round.
+        final_network = averaged if averaged is not None else online
+        save_network(final_network, run_dir / BEST_FILE, {"round": last_round, "final": True})
     live_view.record_stop(stop_reason, last_round)
     log.info(
         SOURCE,
-        f"stopped ({stop_reason}); best {search_tag} consistency {best_mean:.1f}, "
-        f"saved in {run_dir / BEST_FILE}",
+        f"stopped ({stop_reason}); "
+        + (
+            f"kept the final weights of round {last_round}"
+            if args.keep_weights == KEEP_FINAL
+            else f"best {search_tag} consistency {best_mean:.1f}"
+        )
+        + f", saved in {run_dir / BEST_FILE}",
     )
     clear_state(run_dir)
     (run_dir / FINISHED_FILE).write_text(stop_reason + "\n", encoding="utf-8")

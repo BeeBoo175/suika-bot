@@ -233,3 +233,13 @@ def test_a_snapshot_from_before_a_setting_existed_resumes_with_its_default():
 
     with pytest.raises(StateMismatchError, match="own_melon_share"):
         check_settings(older, {**current, "own_melon_share": "0.3"}, Path("run"))
+
+
+def test_a_snapshot_from_before_keep_weights_existed_resumes_only_with_the_best_default():
+    older = {"n_step": "30"}
+    current = {"n_step": "30", "keep_weights": "best"}
+
+    check_settings(older, current, Path("run"))
+
+    with pytest.raises(StateMismatchError, match="keep_weights"):
+        check_settings(older, {**current, "keep_weights": "final"}, Path("run"))
