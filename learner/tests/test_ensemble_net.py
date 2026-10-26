@@ -1,11 +1,12 @@
 """Tests for averaging several networks, all the time or only after the first watermelon."""
 
 import numpy as np
+import pytest
 import torch
 
-from suika_learner.ensemble_net import EnsembleNet, LateEnsembleNet
+from suika_learner.ensemble_net import EnsembleNet, LateEnsembleNet, load_teacher
 from suika_learner.expert_data import ObservationLayout
-from suika_learner.model import WATERMELON_TYPE, PolicyValueNet
+from suika_learner.model import WATERMELON_TYPE, PolicyValueNet, save_network
 
 LAYOUT = ObservationLayout(
     observation_size=199, max_fruits=64, fruit_fields=3, bag_types=5, columns=8
@@ -63,3 +64,26 @@ def test_the_late_ensemble_works_under_mixed_precision():
     assert values.shape == (2,)
     assert logits.shape == (2, LAYOUT.columns)
     assert policy_values.shape == (2,)
+
+
+def test_no_teacher_files_means_no_teacher():
+    assert load_teacher(None, torch.device("cpu"), LAYOUT) is None
+
+
+def test_a_teacher_averages_the_named_networks_and_rejects_a_different_layout(tmp_path):
+    members = networks()
+    files = []
+    for number, member in enumerate(members[:2]):
+        path = tmp_path / f"member{number}.pt"
+        save_network(member, path)
+        files.append(str(path))
+
+    teacher = load_teacher(",".join(files), torch.device("cpu"), LAYOUT)
+
+    assert teacher is not None
+    assert len(teacher.networks) == 2
+    other = ObservationLayout(
+        observation_size=199, max_fruits=64, fruit_fields=3, bag_types=5, columns=16
+    )
+    with pytest.raises(ValueError, match="different observation layout"):
+        load_teacher(",".join(files), torch.device("cpu"), other)

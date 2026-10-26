@@ -28,6 +28,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from suika_learner.ensemble_net import load_teacher
 from suika_learner.env_pool import REPO_ROOT, EnvPool
 from suika_learner.expert_data import DEFAULT_COLUMNS, default_dataset, load
 from suika_learner.expert_games import MODES, games_for_mode, select_games
@@ -500,6 +501,13 @@ def _arguments() -> argparse.Namespace:
         help="per-round decay of a running average of the weights that is tested and saved "
         "instead of the live weights (0 = off)",
     )
+    parser.add_argument(
+        "--teacher-models",
+        default=None,
+        help="comma-separated network files whose averaged search plays the self-play games and "
+        "gives the policy targets; the network being trained is only the student (default: the "
+        "network trains on its own search)",
+    )
     parser.add_argument("--late-share", type=float, default=0.25)
     parser.add_argument(
         "--near-death-share",
@@ -643,6 +651,9 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
     # What the tests play and the saved files hold: the live weights, or their running average.
     averaged = copy.deepcopy(online).to(device).eval() if args.average_decay > 0 else None
     reported = averaged if averaged is not None else actor
+    # Who plays the self-play games: the student itself, or a fixed teacher ensemble.
+    teacher = load_teacher(args.teacher_models, device, online.layout)
+    selfplay_network = teacher if teacher is not None else actor
 
     reward = RewardConfig(score_weight=args.score_weight, clutter_penalty=args.clutter_penalty)
     td_cfg = TdConfig(
@@ -812,7 +823,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
             # Physics and inference for this round overlap the previous round's TD updates.
             sp_batch, observations, next_seed, ep_drops, watched_chunk = _collect_afterstate_steps(
                 pool,
-                actor,
+                selfplay_network,
                 observations,
                 sampler,
                 device,

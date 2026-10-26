@@ -92,6 +92,7 @@ ADDED_SETTING_DEFAULTS = {
     "gm_success_repeat": "0",
     "expert_games": "all",
     "keep_weights": "best",
+    "teacher_models": "None",
 }
 
 

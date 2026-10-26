@@ -243,3 +243,13 @@ def test_a_snapshot_from_before_keep_weights_existed_resumes_only_with_the_best_
 
     with pytest.raises(StateMismatchError, match="keep_weights"):
         check_settings(older, {**current, "keep_weights": "final"}, Path("run"))
+
+
+def test_a_snapshot_from_before_teacher_models_existed_resumes_only_without_a_teacher():
+    older = {"n_step": "30"}
+    current = {"n_step": "30", "teacher_models": "None"}
+
+    check_settings(older, current, Path("run"))
+
+    with pytest.raises(StateMismatchError, match="teacher_models"):
+        check_settings(older, {**current, "teacher_models": "a.pt"}, Path("run"))

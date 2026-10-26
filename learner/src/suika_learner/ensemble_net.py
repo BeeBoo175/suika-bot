@@ -7,9 +7,12 @@ log-probabilities, values as numbers.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import torch
 
-from suika_learner.model import WATERMELON_TYPE, PolicyValueNet
+from suika_learner.expert_data import ObservationLayout
+from suika_learner.model import WATERMELON_TYPE, PolicyValueNet, load_network
 
 
 class EnsembleNet:
@@ -70,3 +73,23 @@ class LateEnsembleNet(EnsembleNet):
         logits[late] = mean_logits.to(logits.dtype)
         values[late] = mean_values.to(values.dtype)
         return logits, values
+
+
+def load_teacher(
+    paths: str | None, device: torch.device, layout: ObservationLayout
+) -> EnsembleNet | None:
+    """The averaged networks named by a comma-separated list of files, or None when none is named.
+
+    A teacher plays the self-play games a student learns from, so it must read the same boards and
+    offer the same columns as the student; anything else is rejected before a run starts.
+    """
+    if paths is None:
+        return None
+    names = [name for name in paths.split(",") if name]
+    if not names:
+        raise ValueError("--teacher-models needs at least one network file")
+    networks = [load_network(Path(name), device) for name in names]
+    for name, network in zip(names, networks, strict=True):
+        if network.layout != layout:
+            raise ValueError(f"teacher {name} has a different observation layout from the student")
+    return EnsembleNet(networks).eval()
