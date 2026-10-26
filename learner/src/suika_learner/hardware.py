@@ -22,6 +22,8 @@ HEADROOM_RAM_MB = 2048
 # Keep 1-2 cores free for Python orchestration, CUDA kernel submission, and OS/S3 sync.
 GPU_SPARE_CORES = 1
 CPU_SPARE_CORES = 2
+# Set it to the CPUs you are entitled to; the Rust pool's threads follow RAYON_NUM_THREADS.
+CPUS_ENVIRONMENT_VARIABLE = "SUIKA_CPUS"
 
 
 @dataclass(frozen=True)
@@ -35,7 +37,16 @@ class ResourcePlan:
 
 
 def effective_cpu_count() -> int:
-    """Available logical CPUs, respecting Linux affinity masks and Docker cgroup v1/v2 quotas."""
+    """Available logical CPUs, respecting Linux affinity masks and Docker cgroup v1/v2 quotas.
+
+    `SUIKA_CPUS` overrides detection: a rented container may report every CPU of its host while
+    only its GPU share of them is guaranteed, and nothing in the container says which.
+    """
+    declared = os.environ.get(CPUS_ENVIRONMENT_VARIABLE)
+    if declared is not None:
+        if not declared.isdigit() or int(declared) < 1:
+            raise ValueError(f"{CPUS_ENVIRONMENT_VARIABLE} must be a positive whole number")
+        return int(declared)
     host = os.cpu_count() or 4
     if hasattr(os, "sched_getaffinity"):
         try:
