@@ -27,7 +27,6 @@ from suika_learner.env_pool import REPO_ROOT, EnvPool
 from suika_learner.expert_data import DEFAULT_COLUMNS, ExpertData, default_dataset, load
 from suika_learner.hardware import configure_torch_runtime, plan_resources
 from suika_learner.imitation import default_model
-from suika_learner.live_view import LiveView
 from suika_learner.log import Log
 from suika_learner.model import PolicyValueNet, load_network, pick_device, save_network
 from suika_learner.play_check import GameRecord, greedy_policy, play
@@ -196,7 +195,6 @@ def _practice(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
     data = load(default_dataset(DEFAULT_COLUMNS))
     eval_seeds, eval_starts = evaluation_games(data, args.eval_empty, args.eval_late)
     sampler = StartSampler(data, args.late_share, np.random.default_rng(args.seed + run.round))
-    live_view = LiveView(run_dir, args.run)
     stop_reason = "drop limit"
     stop = StopRequest()
     with EnvPool(args.workers, args.games, network.layout.columns, log) as pool:
@@ -221,17 +219,6 @@ def _practice(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
             episodes = collector.episodes.take()
             lengths = np.array(episodes.drops or [0])
             rate = args.steps * pool.size / (time.monotonic() - round_started) * 3600
-            live_view.record_round(
-                run.round,
-                run.seconds,
-                args.minutes,
-                rate,
-                float(np.median(lengths)),
-                stats,
-                rollout,
-                network,
-                reward,
-            )
             progress = progress_summary(
                 run.seconds,
                 args.minutes,
@@ -266,7 +253,6 @@ def _practice(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                     save_network(network, run_dir / BEST_FILE, {"round": run.round, "eval": result})
                 else:
                     run.evals_since_best += 1
-                live_view.record_evaluation(run.round, result, improved, run.evals_since_best)
                 log.info(
                     SOURCE,
                     f"evaluation at round {run.round}: drops survived mean {result['mean']:.1f} "
@@ -281,7 +267,6 @@ def _practice(args: argparse.Namespace, run_dir: Path, log: Log) -> None:
                 run.save(run_dir / CHECKPOINT_FILE)
                 last_checkpoint = time.monotonic()
     run.save(run_dir / CHECKPOINT_FILE)
-    live_view.record_stop(stop_reason, run.round)
     log.info(
         SOURCE,
         f"stopped ({stop_reason}) at round {run.round} after {run.drops:,} drops in "

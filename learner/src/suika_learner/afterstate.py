@@ -45,7 +45,6 @@ from suika_learner.gates import (
 )
 from suika_learner.hardware import configure_torch_runtime, plan_resources
 from suika_learner.imitation import default_model
-from suika_learner.live_view import WATCHED_SLOTS, LiveView
 from suika_learner.log import Log
 from suika_learner.model import (
     PolicyValueNet,
@@ -57,7 +56,7 @@ from suika_learner.model import (
 )
 from suika_learner.play_check import describe, play
 from suika_learner.ppo import explained_variance
-from suika_learner.practice import BEST_FILE, LOG_FILE, StopRequest, summarise
+from suika_learner.practice import BEST_FILE, LOG_FILE, StopRequest
 from suika_learner.rollout import RewardConfig
 from suika_learner.run_state import (
     PAUSED_EXIT_CODE,
@@ -286,7 +285,7 @@ def _collect_afterstate_steps(
     slot_histories: list[deque[np.ndarray]] | None = None,
     melon_horizon: int = 0,
     own_melon_ring: NearDeathRing | None = None,
-) -> tuple[TransitionBatch, np.ndarray, int, list[int], dict]:
+) -> tuple[TransitionBatch, np.ndarray, int, list[int]]:
     choose = search_policy_with_targets(
         pool,
         network,
@@ -303,12 +302,7 @@ def _collect_afterstate_steps(
     rew_hist = np.zeros((steps, pool.size), dtype=np.float32)
     died_hist = np.zeros((steps, pool.size), dtype=bool)
     done_hist = np.zeros((steps, pool.size), dtype=bool)
-    watched = min(WATCHED_SLOTS, pool.size)
-    act_watch: list[np.ndarray] = []
-    prob_watch: list[np.ndarray] = []
-    gain_watch: list[np.ndarray] = []
     ep_drops: list[int] = []
-    started = time.monotonic()
     had_melon = count_watermelons(observations, network.layout) >= 1
 
     for t in range(steps):
@@ -333,9 +327,6 @@ def _collect_afterstate_steps(
         if slot_histories is not None:
             for g in range(pool.size):
                 slot_histories[g].append(observations[g].copy())
-        act_watch.append(actions[:watched].copy())
-        prob_watch.append(probs[:watched].copy())
-        gain_watch.append(batch.score_gain[:watched].copy())
 
         observations = batch.observations
         if own_melon_ring is not None:
@@ -363,17 +354,6 @@ def _collect_afterstate_steps(
                 ended, seeds, sampler.sample(len(ended)), lambda: sampler.sample(1)[0]
             )
             had_melon[ended] = count_watermelons(observations[ended], network.layout) >= 1
-
-    dt = max(time.monotonic() - started, 1e-4)
-    watched_chunk = {
-        "rate": (steps * pool.size) / dt * 3600.0,
-        "median_drops": float(np.median(ep_drops)) if ep_drops else 0.0,
-        "obs_chunk": obs_hist[:, :watched],
-        "act_chunk": np.stack(act_watch, axis=0),
-        "prob_chunk": np.stack(prob_watch, axis=0),
-        "gain_chunk": np.stack(gain_watch, axis=0),
-        "done_chunk": done_hist[:, :watched],
-    }
 
     # Convert each game slot's contiguous trajectory segments into exact n-step transitions.
     parts: list[TransitionBatch] = []
@@ -407,7 +387,6 @@ def _collect_afterstate_steps(
         observations,
         next_seed,
         ep_drops,
-        watched_chunk,
     )
 
 
@@ -721,7 +700,6 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
     )
 
     eval_seeds = list(range(EVAL_FIRST_SEED, EVAL_FIRST_SEED + args.eval_seeds))
-    live_view = LiveView(run_dir, args.run, patience=args.patience, eval_every=args.eval_every)
     stop = StopRequest()
     persistence = RunPersistence(
         run_dir,
@@ -752,7 +730,6 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
     first_round = 1
     stop_reason = "round limit"
     paused = False
-    run_started = time.monotonic()
     last_round = 0
     pending: Future | None = None
 
@@ -798,7 +775,6 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
             append_test(run_dir, first_test)
             best_mean = consistency_value(first_test)
             log.info(SOURCE, describe(f"round 0 (init {search_tag})", base_recs))
-            live_view.record_evaluation(0, summarise(base_recs, len(eval_seeds)), True, 0)
 
         seeds = list(range(next_seed, next_seed + pool.size))
         next_seed += pool.size
@@ -821,7 +797,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
                 break
             t0 = time.monotonic()
             # Physics and inference for this round overlap the previous round's TD updates.
-            sp_batch, observations, next_seed, ep_drops, watched_chunk = _collect_afterstate_steps(
+            sp_batch, observations, next_seed, ep_drops = _collect_afterstate_steps(
                 pool,
                 selfplay_network,
                 observations,
@@ -867,23 +843,6 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
                 td_cfg,
                 learner_rng,
             )
-            live_view.record_search_chunk(
-                chunk_id=r,
-                iteration=r,
-                elapsed_seconds=time.monotonic() - run_started,
-                rate=watched_chunk["rate"],
-                median_drops=watched_chunk["median_drops"],
-                obs_chunk=watched_chunk["obs_chunk"],
-                act_chunk=watched_chunk["act_chunk"],
-                prob_chunk=watched_chunk["prob_chunk"],
-                gain_chunk=watched_chunk["gain_chunk"],
-                done_chunk=watched_chunk["done_chunk"],
-                network=actor,
-                device=device,
-                label=f"Afterstate TD R{r} ({search_tag})",
-                critic_r2=stats["tdR2"],
-                value_mse=stats["valueLoss"],
-            )
             dt = max(time.monotonic() - t0, 1e-4)
             med = float(np.median(ep_drops)) if ep_drops else 0.0
             nd_tag = f", nd_ring {near_death_ring.size:,}" if near_death_ring is not None else ""
@@ -917,7 +876,6 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
                         run_dir / BEST_FILE,
                         {"round": r, "evalMean": float(np.mean(test.drops)), "td": asdict(td_cfg)},
                     )
-                live_view.record_evaluation(r, summarise(recs, len(eval_seeds)), improved, no_gain)
                 log.info(
                     SOURCE,
                     describe(f"round {r} ({search_tag})", recs)
@@ -957,14 +915,12 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
             pending.result()
 
     if paused:
-        live_view.record_stop("paused", last_round)
         log.info(SOURCE, f"paused before round {last_round}; run the same command to resume")
         return True
     if args.keep_weights == KEEP_FINAL and not stop_reason.startswith("rejected"):
         # The learner's newest weights, which include the updates of the last round.
         final_network = averaged if averaged is not None else online
         save_network(final_network, run_dir / BEST_FILE, {"round": last_round, "final": True})
-    live_view.record_stop(stop_reason, last_round)
     log.info(
         SOURCE,
         f"stopped ({stop_reason}); "
