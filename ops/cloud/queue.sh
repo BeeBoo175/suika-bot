@@ -15,6 +15,7 @@ QUEUE_DIR="${QUEUE_DIR:-$ROOT/.cache/queue}"
 : "${TOTAL_CPUS:?set TOTAL_CPUS to the vCPUs you are entitled to}"
 SLOTS="${SLOTS:-3}"; GPUS="${GPUS:-1}"
 IDLE_SECONDS="${IDLE_SECONDS:-900}"; POLL_SECONDS="${POLL_SECONDS:-20}"
+export PYTHONPATH="${SUIKA_RUST_DIR:-$ROOT/.cache/rust}${PYTHONPATH:+:$PYTHONPATH}"
 PER_SLOT_CPUS=$(( TOTAL_CPUS / SLOTS ))
 [ "$PER_SLOT_CPUS" -ge 1 ] || { echo "TOTAL_CPUS must be at least SLOTS" >&2; exit 2; }
 

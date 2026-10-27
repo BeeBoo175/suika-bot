@@ -18,6 +18,9 @@ files=(
   .cache/inputs
   .cache/replay/python_eval.py
   .cache/replay/tools/compare_sets.py
+  .cache/replay/tools/seed_luck.py
+  .cache/replay/tools/value_screen.py
+  .cache/replay/b2-labels.npz
   ".cache/models/$upstream-imitation.pt"
   ".cache/runs/$upstream-warm"
 )
