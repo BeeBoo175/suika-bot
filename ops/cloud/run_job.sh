@@ -3,7 +3,7 @@
 # One distillation experiment on a cloud box, the portable form of the local run_variant2 and
 # eval_model scripts: copies the upstream imitation network and warm-up, runs the pipeline's
 # distillation stage, then evaluates the result on the 512 dev seeds in two halves.
-# DRY_RUN=1 prints the commands instead of running them.
+# DRY_RUN=1 prints the commands instead of running them; EVAL_SEEDS=<n> shortens each evaluation half.
 set -euo pipefail
 
 name=$1; seed=$2; upstream=$3; shift 3
@@ -19,7 +19,7 @@ run() { if [ "${DRY_RUN:-0}" = "1" ]; then echo "+ $*"; else "$@"; fi; }
 # Evaluates 256 dev seeds from <first-seed>, writing <name>-dev-<tag>.jsonl.
 evaluate_half() {
   local first=$1 tag=$2 out="$RESULTS/$name-dev-$2.jsonl"
-  local command=("$PY" "$RESULTS/python_eval.py" "$model" "$first" 256 "$out" 8 4 exact 0.3 "$half")
+  local command=("$PY" "$RESULTS/python_eval.py" "$model" "$first" "${EVAL_SEEDS:-256}" "$out" 8 4 exact 0.3 "$half")
   if [ "${DRY_RUN:-0}" = "1" ]; then
     echo "+ ${command[*]}"
   else

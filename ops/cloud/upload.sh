@@ -1,0 +1,43 @@
+#!/bin/bash
+# Usage (from your own machine): upload.sh <user@host> <ssh-port> <upstream> [teacher-run ...]
+# Sends the committed code of the checked-out branch and the data one job needs to a rented box:
+# the expert dataset, the replays, the evaluation scripts, the upstream imitation network and
+# warm-up run, and the best network of each named teacher run. Files are streamed as tar over ssh.
+# The data is read from DATA_ROOT (default: this checkout).
+# DRY_RUN=1 lists what would be sent. DEST is the folder on the box (default /workspace/suika).
+set -euo pipefail
+
+target=$1; port=$2; upstream=$3; shift 3
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+DATA_ROOT="${DATA_ROOT:-$ROOT}"
+DEST="${DEST:-/workspace/suika}"
+SSH=(ssh -p "$port" -o StrictHostKeyChecking=accept-new "$target")
+
+files=(
+  .cache/datasets/expert-c32
+  .cache/inputs
+  .cache/replay/python_eval.py
+  .cache/replay/tools/compare_sets.py
+  ".cache/models/$upstream-imitation.pt"
+  ".cache/runs/$upstream-warm"
+)
+for teacher in "$@"; do
+  files+=(".cache/runs/$teacher/best.pt")
+done
+
+for path in "${files[@]}"; do
+  [ -e "$DATA_ROOT/$path" ] || { echo "missing $DATA_ROOT/$path" >&2; exit 1; }
+done
+
+if [ "${DRY_RUN:-0}" = "1" ]; then
+  echo "code: git archive HEAD of $(git -C "$ROOT" branch --show-current)"
+  (cd "$DATA_ROOT" && du -sh "${files[@]}")
+  exit 0
+fi
+
+"${SSH[@]}" "mkdir -p '$DEST'"
+echo "sending the code"
+git -C "$ROOT" archive --format=tar HEAD | "${SSH[@]}" "tar -x -C '$DEST'"
+echo "sending the data"
+tar -c -C "$DATA_ROOT" "${files[@]}" | "${SSH[@]}" "tar -x -C '$DEST'"
+echo "uploaded to $target:$DEST; next: ssh in and run ops/cloud/setup.sh"
