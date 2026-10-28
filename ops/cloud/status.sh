@@ -12,4 +12,5 @@ backlog=$(( $(wc -l < backlog.txt) - $(cat backlog_taken.txt 2>/dev/null || echo
 echo "== lines left: queue $queued, backlog $backlog"
 echo "== running: $(grep -c '^START' status.txt) started, $(grep -c '^DONE' status.txt) done, $(grep -c '^FAILED' status.txt) failed"
 if command -v pgrep >/dev/null; then echo "== runner: $(pgrep -fc 'ops/cloud/queue.sh' || true) process(es)"; fi
+df -h "$ROOT" | tail -1 | awk '{print "== disk: " $3 " used of " $2 " (" $5 ")"}'
 command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader
