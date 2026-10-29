@@ -40,7 +40,7 @@ fi
 
 "${SSH[@]}" "mkdir -p '$DEST'"
 echo "sending the code"
-git -C "$ROOT" archive --format=tar HEAD | "${SSH[@]}" "tar -x -C '$DEST'"
+bash "$ROOT/ops/cloud/sync.sh" "$target" "$port"
 echo "sending the data"
 tar -c -C "$DATA_ROOT" "${files[@]}" | "${SSH[@]}" "tar -x -C '$DEST'"
 echo "uploaded to $target:$DEST; next: ssh in and run ops/cloud/setup.sh"
