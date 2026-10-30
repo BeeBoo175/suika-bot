@@ -15,7 +15,7 @@ from pathlib import Path
 import torch
 
 from suika_learner.log import Log
-from suika_learner.model import NetworkConfig
+from suika_learner.model import network_config
 
 SOURCE = "soup"
 MIN_NETWORKS = 2
@@ -23,7 +23,7 @@ MIN_NETWORKS = 2
 
 def same_config(left: dict, right: dict) -> bool:
     """Whether two saved networks have one config; keys an older file lacks read as defaults."""
-    return NetworkConfig(**left["config"]) == NetworkConfig(**right["config"])
+    return network_config(left["config"]) == network_config(right["config"])
 
 
 def average_checkpoints(paths: list[Path], weights: list[float] | None = None) -> dict:

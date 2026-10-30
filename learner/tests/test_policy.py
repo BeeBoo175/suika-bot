@@ -7,7 +7,13 @@ from suika_learner.env_pool import EnvPool
 from suika_learner.expert_data import ExpertData, ObservationLayout, mirrored
 from suika_learner.imitation import column_policy_loss, split_games
 from suika_learner.log import Log
-from suika_learner.model import NetworkConfig, PolicyValueNet, load_network, save_network
+from suika_learner.model import (
+    NetworkConfig,
+    PolicyValueNet,
+    load_network,
+    network_config,
+    save_network,
+)
 from suika_learner.play_check import (
     GameRecord,
     compare,
@@ -297,3 +303,14 @@ def test_jitter_moves_fruit_by_pixels_not_world_units_and_leaves_empty_slots_and
     shift_in_pixels = ((jittered[:, 1] - 0.1) * PIXELS_PER_WORLD_UNIT).std().item()
     assert 2.0 < shift_in_pixels < 4.0
     assert not torch.equal(jittered[:, 2], boards[:, 2])
+
+
+def test_the_settings_of_an_absent_outcome_head_are_ignored():
+    saved = {"width": 32, "layers": 1, "outcome_head": False, "outcome_weight": 0.0}
+
+    assert network_config(saved) == NetworkConfig(width=32, layers=1)
+
+
+def test_a_checkpoint_with_an_outcome_head_is_refused():
+    with pytest.raises(ValueError, match="outcome head"):
+        network_config({"outcome_head": True, "outcome_weight": 1.0})

@@ -563,8 +563,22 @@ def with_melon_head(network: PolicyValueNet) -> PolicyValueNet:
     return upgraded.eval()
 
 
+def network_config(saved: dict) -> NetworkConfig:
+    """The config of a saved network.
+
+    Some checkpoints carry the settings of an optional outcome head. Without the head they describe
+    exactly this network and are dropped; with it the file holds a network that cannot be built.
+    """
+    settings = dict(saved)
+    if settings.pop("outcome_head", False):
+        raise ValueError("this checkpoint has an outcome head, which this network does not have")
+    settings.pop("outcome_weight", None)
+    return NetworkConfig(**settings)
+
+
 def load_network(path: Path, device: torch.device) -> PolicyValueNet:
     saved = torch.load(path, map_location=device, weights_only=True)
-    network = PolicyValueNet(ObservationLayout(**saved["layout"]), NetworkConfig(**saved["config"]))
+    config = network_config(saved["config"])
+    network = PolicyValueNet(ObservationLayout(**saved["layout"]), config)
     network.load_state_dict(saved["state"])
     return network.to(device).eval()
