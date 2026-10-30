@@ -48,7 +48,7 @@ for line in "${running[@]:-}"; do
     say WARN "$name started but has no training log yet (setup or the first test may still be running)"
     continue
   fi
-  last=$(grep -aE "\] round [0-9]+/[0-9]+ \(" "$log" | tail -n 1)
+  last=$(grep -aE "INFO round [0-9]+/[0-9]+ \(" "$log" | tail -n 1)
   round=$(sed -nE 's/.*round ([0-9]+\/[0-9]+) \(([0-9.]+)s\).*/\1 (\2 s per round)/p' <<< "$last")
   age=$(( now - $(stat -c %Y "$log") ))
   if [ "$age" -gt "$STALL_SECONDS" ]; then
