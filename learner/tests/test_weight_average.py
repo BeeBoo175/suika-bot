@@ -3,7 +3,8 @@
 import pytest
 import torch
 
-from suika_learner.weight_average import blend_into, scheduled_learning_rate
+from suika_learner.afterstate import _soft_reset_due
+from suika_learner.weight_average import blend_into, scheduled_learning_rate, soft_reset
 
 
 class _Holder(torch.nn.Module):
@@ -49,3 +50,33 @@ def test_a_final_fraction_of_one_keeps_the_rate_constant():
 
 def test_a_single_round_run_uses_the_base_rate():
     assert scheduled_learning_rate(2.0, 0.1, 1, 1) == 2.0
+
+
+def test_a_soft_reset_keeps_a_share_of_the_weights_and_leaves_integer_buffers():
+    network = _Holder(10.0, 7)
+    fresh = _Holder(0.0, 99)
+
+    soft_reset(network, fresh, retain=0.9)
+
+    assert torch.allclose(network.weight, torch.full((3,), 9.0))
+    assert network.counter.item() == 7
+    assert torch.allclose(fresh.weight, torch.zeros(3))
+
+
+def test_retaining_everything_changes_nothing():
+    network = _Holder(4.0, 1)
+
+    soft_reset(network, _Holder(0.0, 0), retain=1.0)
+
+    assert torch.allclose(network.weight, torch.full((3,), 4.0))
+
+
+def test_resets_fall_in_the_middle_of_each_period_away_from_checkpoints_and_tests():
+    rounds = [round_number for round_number in range(1, 101) if _soft_reset_due(round_number, 25)]
+
+    assert rounds == [12, 37, 62, 87]
+    assert not any(round_number % 25 == 0 for round_number in rounds)
+
+
+def test_a_period_of_zero_never_resets():
+    assert not any(_soft_reset_due(round_number, 0) for round_number in range(1, 50))

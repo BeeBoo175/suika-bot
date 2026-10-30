@@ -84,7 +84,7 @@ from suika_learner.transitions import (
     repeat_rows,
     with_melon_labels,
 )
-from suika_learner.weight_average import blend_into, scheduled_learning_rate
+from suika_learner.weight_average import blend_into, scheduled_learning_rate, soft_reset
 from suika_learner.weight_choice import KEEP_BEST, KEEP_CHOICES, KEEP_FINAL, judge_test, plateaued
 
 SOURCE = "afterstate"
@@ -481,6 +481,20 @@ def _arguments() -> argparse.Namespace:
         "instead of the live weights (0 = off)",
     )
     parser.add_argument(
+        "--soft-reset-every",
+        type=int,
+        default=0,
+        help="every this many rounds (in the middle of the period, so saved checkpoints and tests "
+        "never see a fresh reset) pull the live weights part of the way toward a random "
+        "initialisation (0 = off)",
+    )
+    parser.add_argument(
+        "--soft-reset-retain",
+        type=float,
+        default=0.9,
+        help="share of the current weights kept by a soft reset",
+    )
+    parser.add_argument(
         "--teacher-models",
         default=None,
         help="comma-separated network files whose averaged search plays the self-play games and "
@@ -566,6 +580,8 @@ def _arguments() -> argparse.Namespace:
     args = parser.parse_args()
     if not 0.0 <= args.average_decay < 1.0:
         parser.error("--average-decay must be in [0, 1)")
+    if args.soft_reset_every < 0 or not 0.0 < args.soft_reset_retain <= 1.0:
+        parser.error("--soft-reset-every must be >= 0 and --soft-reset-retain in (0, 1]")
     if not 0.0 <= args.lr_final_fraction <= 1.0:
         parser.error("--lr-final-fraction must be in [0, 1]")
     return args
@@ -606,6 +622,11 @@ def _evaluate(
 ) -> list:
     policy = search_policy(pool, network, device, search_cfg)
     return play(pool, policy, seeds, max_drops, Log(echo=False))
+
+
+def _soft_reset_due(round_number: int, every: int) -> bool:
+    """True in the middle of each period of `every` rounds, away from checkpoints and tests."""
+    return every > 0 and round_number % every == every // 2
 
 
 def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
@@ -820,6 +841,13 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
             if pending is not None and not math.isfinite(stats["valueLoss"]):
                 stop_reason = _reject(run_dir, log, r, "non-finite training loss")
                 break
+            if _soft_reset_due(r, args.soft_reset_every):
+                fresh = PolicyValueNet(online.layout, online.config).to(device)
+                soft_reset(online, fresh, args.soft_reset_retain)
+                log.info(
+                    SOURCE,
+                    f"round {r}: soft reset keeping {args.soft_reset_retain:.2f} of the weights",
+                )
             actor.load_state_dict(online.state_dict())
             actor.eval()
             if averaged is not None:

@@ -1,4 +1,4 @@
-"""Steadier weights for a run: a running average of the learner and a decaying learning rate.
+"""Steadier weights for a run: a running average, a decaying learning rate and soft resets.
 
 Two runs that differ only by seed end at very different strengths because the learner keeps moving
 when training stops. Averaging the weights over the last few rounds and shrinking the step size
@@ -23,6 +23,23 @@ def blend_into(average: torch.nn.Module, online: torch.nn.Module, decay: float) 
                 averaged.mul_(decay).add_(current, alpha=1.0 - decay)
             else:
                 averaged.copy_(current)
+
+
+def soft_reset(network: torch.nn.Module, fresh: torch.nn.Module, retain: float) -> None:
+    """Moves `network` toward a freshly initialised `fresh`.
+
+    weight = retain * weight + (1 - retain) * fresh.
+
+    Long runs lose the ability to learn (dormant units, growing weights), which shows as a model
+    that peaks and then slides. Pulling the weights part of the way back toward a random start
+    restores it while the replay buffer keeps what was learned. Integer buffers are left alone.
+    """
+    with torch.no_grad():
+        for current, initial in zip(
+            network.state_dict().values(), fresh.state_dict().values(), strict=True
+        ):
+            if current.is_floating_point():
+                current.mul_(retain).add_(initial, alpha=1.0 - retain)
 
 
 def scheduled_learning_rate(
