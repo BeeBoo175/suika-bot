@@ -5,6 +5,7 @@ set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 QUEUE_DIR="${QUEUE_DIR:-$ROOT/.cache/queue}"
 cd "$QUEUE_DIR" 2>/dev/null || { echo "no queue folder at $QUEUE_DIR"; exit 1; }
+touch status.txt
 echo "== code on this box: $(cat "$ROOT/.cache/synced-commit.txt" 2>/dev/null || echo unknown)"
 echo "== last status lines"
 tail -n 6 status.txt | cut -c1-260
