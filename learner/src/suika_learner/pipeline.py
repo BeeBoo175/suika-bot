@@ -81,9 +81,20 @@ WARM_UP_ARGUMENTS = (
     "4",
 )
 # Distillation: two-drop search (6 first moves, 3 follow-ups) teaches the policy and the value.
+# Long cosine-decayed training that keeps the running weight average of its last rounds measured
+# 53% of dev games past the second watermelon on three seeds (200 rounds: about 47%); the in-run
+# tests only chart progress, so the final weights are kept.
 DISTILL_ARGUMENTS = (
     "--rounds",
-    "200",
+    "400",
+    "--lr-final-fraction",
+    "0.1",
+    "--average-decay",
+    "0.8",
+    "--keep-weights",
+    "final",
+    "--save-every",
+    "25",
     "--games",
     "4",
     "--updates-per-round",
@@ -101,7 +112,7 @@ DISTILL_ARGUMENTS = (
     "--search-ply2-k",
     "3",
     "--eval-every",
-    "10",
+    "50",
     "--eval-seeds",
     "128",
     "--patience",

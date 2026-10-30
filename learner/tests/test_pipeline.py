@@ -266,3 +266,12 @@ def test_the_default_pipeline_has_no_relabelling_and_settings_reach_the_blended_
     ]
     assert value_after(relabelled[3].arguments, "--epochs") == "7"
     assert value_after(relabelled[1].arguments, "--epochs") == "10"
+
+
+def test_distillation_defaults_to_the_long_decayed_averaged_recipe():
+    _, _, _, distillation = build_stages("rebuild-test", 4)
+
+    assert value_after(distillation.arguments, "--rounds") == "400"
+    assert value_after(distillation.arguments, "--lr-final-fraction") == "0.1"
+    assert value_after(distillation.arguments, "--average-decay") == "0.8"
+    assert value_after(distillation.arguments, "--keep-weights") == "final"
