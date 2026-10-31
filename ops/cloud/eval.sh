@@ -18,7 +18,8 @@ mkdir -p "$RESULTS"
 # Evaluates 256 dev seeds (or EVAL_SEEDS) from <first-seed>, writing <tag>-dev-<part>.jsonl.
 evaluate_half() {
   local first=$1 part=$2 out="$RESULTS/$tag-dev-$2.jsonl"
-  local command=("$PY" "$RESULTS/python_eval.py" "$model" "$first" "${EVAL_SEEDS:-256}" "$out" 8 4 exact 0.3 "$half")
+  local command=("$PY" -m suika_learner.evaluate --model "$model" --first-seed "$first"
+    --games "${EVAL_SEEDS:-256}" --max-drops "${EVAL_MAX_DROPS:-2000}" --workers "$half" --output "$out")
   if [ "${DRY_RUN:-0}" = "1" ]; then
     echo "+ ${command[*]}"
   else

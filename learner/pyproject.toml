@@ -29,6 +29,7 @@ suika-barrier = "suika_learner.barrier:main"
 suika-model-metrics = "suika_learner.model_metrics:main"
 suika-export-onnx = "suika_learner.export_onnx:main"
 suika-soup = "suika_learner.weight_soup:main"
+suika-evaluate = "suika_learner.evaluate:main"
 
 # CUDA 12.8 builds of PyTorch; uv picks them for torch only.
 [tool.uv.sources]

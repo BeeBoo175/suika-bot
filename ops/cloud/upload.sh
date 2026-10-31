@@ -16,7 +16,6 @@ SSH=(ssh -p "$port" -o StrictHostKeyChecking=accept-new "$target")
 files=(
   .cache/datasets/expert-c32
   .cache/inputs
-  .cache/replay/python_eval.py
   .cache/replay/tools/compare_sets.py
   .cache/replay/tools/seed_luck.py
   .cache/replay/tools/value_screen.py
