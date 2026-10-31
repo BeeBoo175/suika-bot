@@ -1,0 +1,5 @@
+Recorded games from the suika.world leaderboards, played by other people.
+
+Each file is one replay: a solo board or the two boards of a co-op game. Player ids are replaced by
+numbers and the original game ids are not kept; the recorded drops are unchanged. The files are the
+input of the imitation stage and of the expert part of training (`suika-expert-data`).

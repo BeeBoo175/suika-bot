@@ -1,7 +1,7 @@
 #!/bin/bash
 # Usage (from your own machine): upload.sh <user@host> <ssh-port> [upstream [teacher-run ...]]
 # Sends the committed code of the checked-out branch and the data jobs need to a rented box: the
-# expert dataset and the replays; with an upstream run also its imitation network and warm-up, and
+# expert dataset; with an upstream run also its imitation network and warm-up and
 # the best network of each named teacher run. Without one the box builds every model from scratch.
 # Local analysis tools are sent when they exist. Files are streamed as tar over ssh.
 # The data is read from DATA_ROOT (default: this checkout).
@@ -18,7 +18,6 @@ SSH=(ssh -p "$port" -o StrictHostKeyChecking=accept-new "$target")
 
 files=(
   .cache/datasets/expert-c32
-  .cache/inputs
 )
 for tool in .cache/replay/tools/compare_sets.py .cache/replay/tools/seed_luck.py \
   .cache/replay/tools/value_screen.py .cache/replay/b2-labels.npz; do

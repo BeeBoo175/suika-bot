@@ -3,7 +3,10 @@
 `build` replays the recordings on the exact engine in parallel Node processes, one shard each
 (`packages/sim/scripts/expert-dataset.ts`); `load` reads the shards back as one set of arrays, with
 game ids numbered across shards so held-out splits keep whole games together.
-Usage: cd learner; uv run suika-expert-data
+
+The recordings come with the repository, with player ids replaced by numbers. `--replays` builds the
+dataset from another folder instead, for example games fetched by `suika-replays`.
+Usage: cd learner; uv run suika-expert-data [--replays <folder>]
 """
 
 from __future__ import annotations
@@ -11,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import threading
 from dataclasses import dataclass
@@ -22,7 +26,7 @@ from suika_learner.env_pool import REPO_ROOT, SERVER_SCRIPT, VITE_NODE
 from suika_learner.log import Log
 
 SOURCE = "expert-data"
-REPLAY_DIRECTORIES = (Path(".cache/inputs/replays"), Path(".cache/inputs/replays-coop"))
+BUNDLED_REPLAYS = REPO_ROOT / "learner" / "data" / "expert-replays"
 DATASET_SCRIPT = SERVER_SCRIPT.parent / "expert-dataset.ts"
 DEFAULT_COLUMNS = 32
 SPARE_CORES = 2
@@ -54,13 +58,40 @@ def default_dataset(columns: int) -> Path:
     return REPO_ROOT / ".cache" / "datasets" / f"expert-c{columns}"
 
 
-def build(output: Path, columns: int, workers: int, log: Log) -> None:
+def replay_files(folder: Path) -> list[Path]:
+    """Every replay under `folder`, in the order that numbers the dataset's games."""
+    files = sorted(folder.rglob("*.bin"), key=lambda path: path.relative_to(folder).as_posix())
+    if not files:
+        raise FileNotFoundError(f"no replay files under {folder}")
+    return files
+
+
+def build(
+    output: Path, columns: int, workers: int, log: Log, replays: Path = BUNDLED_REPLAYS
+) -> None:
+    """Replaces the dataset at `output` with one built from the replays under `replays`.
+
+    The shards are written aside and moved into place when all succeeded, so a failed build leaves
+    the old dataset and a new one keeps no shard of the old.
+    """
+    files = replay_files(replays)
+    unfinished = output.with_name(f"{output.name}.part")
+    shutil.rmtree(unfinished, ignore_errors=True)
+    _build_shards(unfinished, columns, workers, log, files)
+    replace_directory(unfinished, output)
+
+
+def replace_directory(source: Path, target: Path) -> None:
+    """Moves the dataset in `source` to `target`; refuses to remove anything but a dataset."""
+    if target.exists():
+        if any(not entry.name.startswith("shard-") for entry in target.iterdir()):
+            raise ValueError(f"{target} holds more than dataset shards; choose another --output")
+        shutil.rmtree(target)
+    source.rename(target)
+
+
+def _build_shards(output: Path, columns: int, workers: int, log: Log, replays: list[Path]) -> None:
     """Writes `output/shard-<i>` for every share of the replay files, all shards in parallel."""
-    replays = sorted(
-        path for directory in REPLAY_DIRECTORIES for path in (REPO_ROOT / directory).glob("*.bin")
-    )
-    if not replays:
-        raise FileNotFoundError(f"no replay files under {REPLAY_DIRECTORIES} in {REPO_ROOT}")
     shards = [replays[index::workers] for index in range(workers) if replays[index::workers]]
     log.info(SOURCE, f"{len(replays)} replay files in {len(shards)} shards, {columns} columns")
     processes = []
@@ -149,6 +180,9 @@ def main() -> None:
     parser.add_argument("--columns", type=int, default=DEFAULT_COLUMNS)
     parser.add_argument("--workers", type=int, default=max((os.cpu_count() or 4) - SPARE_CORES, 1))
     parser.add_argument("--output", type=Path, help="defaults to .cache/datasets/expert-c<columns>")
+    parser.add_argument(
+        "--replays", type=Path, default=BUNDLED_REPLAYS, help="folder of replay files"
+    )
     args = parser.parse_args()
     log = Log()
     output = args.output or default_dataset(args.columns)
