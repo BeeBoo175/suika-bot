@@ -2,6 +2,10 @@
 
 The games belong to their players and are not part of the repository.
 
+- `--leaderboard` reads the games on the current leaderboards and fetches all of them. It needs
+  your own signed-in session: put the browser's cookie header for suika.world in the environment
+  variable `SUIKA_COOKIE`. Games of the pinned set go to their pinned files (this also finds ids
+  the id list lacks); the others are newer games, below.
 - With no arguments the pinned set is fetched: the files named in `learner/expert-replays.sha256`,
   checked against it, using the full game ids in `learner/expert-replay-ids.txt` (a solo file
   carries only the first part of its id). A replay is fetched by id, so the set stays the same
@@ -11,7 +15,7 @@ The games belong to their players and are not part of the repository.
   from the pinned set, because the pipeline trains on every file in its replay folders;
   `--add-to-dataset` puts them there on purpose.
 
-Usage: cd learner; uv run suika-replays [game id or link ...] [--from <saved page or list>]
+Usage: cd learner; uv run suika-replays [--leaderboard] [game id or link ...] [--from <file>]
 """
 
 from __future__ import annotations
@@ -19,6 +23,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import os
 import re
 import struct
 import time
@@ -30,6 +35,7 @@ from pathlib import Path, PurePosixPath
 
 from suika_learner.env_pool import REPO_ROOT
 from suika_learner.expert_data import REPLAY_DIRECTORIES
+from suika_learner.leaderboard import LeaderboardError, leaderboard_ids
 from suika_learner.log import Log
 
 SOURCE = "replays"
@@ -60,6 +66,7 @@ USER_AGENT = "suika-replay-download"
 TIMEOUT_SECONDS = 30
 PAUSE_SECONDS = 0.5
 MAX_REPLAY_BYTES = 1_000_000
+COOKIE_VARIABLE = "SUIKA_COOKIE"
 
 Fetch = Callable[[str], bytes]
 # The folders for solo and for co-op games.
@@ -221,6 +228,43 @@ def newer_games(arguments: list[str], sources: list[Path]) -> list[Wanted]:
     return [Wanted(game_id) for game_id in dict.fromkeys(ids)]
 
 
+def split_leaderboard(
+    found: list[str], pinned: list[Wanted]
+) -> tuple[list[Wanted], list[Wanted], list[str]]:
+    """The leaderboard's games as pinned files and newer games, and the ids the pinned list gained.
+
+    A pinned file whose id was not recorded is matched to a leaderboard game by its name.
+    """
+    by_stem = {file_stem(game_id): game_id for game_id in found}
+    listed, gained, taken = [], [], set()
+    for game in pinned:
+        stem = file_stem(game.path.stem)
+        if stem not in by_stem:
+            continue
+        taken.add(stem)
+        if game.game_id is None:
+            gained.append(by_stem[stem])
+        listed.append(Wanted(game.game_id or by_stem[stem], game.path, game.checksum))
+    newer = [Wanted(game_id) for stem, game_id in by_stem.items() if stem not in taken]
+    return listed, newer, gained
+
+
+def fetch_leaderboard(args: argparse.Namespace, log: Log, folders: Folders) -> list[str]:
+    """Downloads every game of the current leaderboards; returns the ids that failed."""
+    found = leaderboard_ids(os.environ.get(COOKIE_VARIABLE, ""))
+    pinned = read_manifest(args.manifest, read_game_ids(args.ids))
+    listed, newer, gained = split_leaderboard(found, pinned)
+    log.info(
+        SOURCE,
+        f"{len(found)} games on the leaderboards: {len(listed)} in the pinned set, "
+        f"{len(newer)} newer",
+    )
+    for game_id in gained:
+        log.info(SOURCE, f"id missing from {args.ids.name}, add this line: {game_id}")
+    failed = download(listed, REPO_ROOT, log, pause=PAUSE_SECONDS)
+    return failed + download(newer, REPO_ROOT, log, pause=PAUSE_SECONDS, folders=folders)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("games", nargs="*", help="game ids or links of newer games")
@@ -233,6 +277,11 @@ def main() -> None:
         help="a saved page or text file holding game links or ids, repeatable",
     )
     parser.add_argument(
+        "--leaderboard",
+        action="store_true",
+        help=f"fetch the games on the current leaderboards, signed in by ${COOKIE_VARIABLE}",
+    )
+    parser.add_argument(
         "--add-to-dataset",
         action="store_true",
         help="save newer games where the pipeline reads them, which changes the training data",
@@ -242,8 +291,17 @@ def main() -> None:
     args = parser.parse_args()
     log = Log()
     newer = bool(args.games or args.sources)
-    if args.add_to_dataset and not newer:
-        parser.error("--add-to-dataset needs ids, links or --from")
+    if args.add_to_dataset and not (newer or args.leaderboard):
+        parser.error("--add-to-dataset needs --leaderboard, ids, links or --from")
+    if args.leaderboard and newer:
+        parser.error("--leaderboard takes no ids, links or --from")
+    folders = REPLAY_DIRECTORIES if args.add_to_dataset else EXTRA_DIRECTORIES
+    if args.leaderboard:
+        try:
+            failed = fetch_leaderboard(args, log, folders)
+        except (OSError, ValueError, LeaderboardError) as error:
+            parser.error(str(error))
+        raise SystemExit(1 if failed else 0)
     try:
         if newer:
             games = newer_games(args.games, args.sources)
@@ -251,7 +309,6 @@ def main() -> None:
             games = read_manifest(args.manifest, read_game_ids(args.ids))
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    folders = REPLAY_DIRECTORIES if args.add_to_dataset else EXTRA_DIRECTORIES
     failed = download(games, REPO_ROOT, log, pause=PAUSE_SECONDS, folders=folders)
     if not newer:
         extra = unlisted_files(games, REPO_ROOT)

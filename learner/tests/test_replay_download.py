@@ -16,6 +16,7 @@ from suika_learner.replay_download import (
     newer_games,
     read_game_ids,
     read_manifest,
+    split_leaderboard,
     unlisted_files,
 )
 
@@ -158,3 +159,20 @@ def test_files_outside_the_pinned_list_are_found(tmp_path: Path):
     pinned = [Wanted(None, Path(".cache/inputs/replays/listed00.bin"), "0" * 64)]
 
     assert unlisted_files(pinned, tmp_path) == [folder / "added000.bin"]
+
+
+def test_leaderboard_games_fill_pinned_files_and_the_rest_are_newer():
+    known = Path(".cache/inputs/replays/aaaa0000.bin")
+    unknown = Path(".cache/inputs/replays/99bab144-top.bin")
+    gone = Path(".cache/inputs/replays/bbbb0000.bin")
+    pinned = [
+        Wanted("aaaa0000", known, "1" * 64),
+        Wanted(None, unknown, "2" * 64),
+        Wanted("bbbb0000", gone, "3" * 64),
+    ]
+
+    listed, newer, gained = split_leaderboard(["aaaa0000", SOLO_ID, "NEWGAME123"], pinned)
+
+    assert listed == [Wanted("aaaa0000", known, "1" * 64), Wanted(SOLO_ID, unknown, "2" * 64)]
+    assert newer == [Wanted("NEWGAME123")]
+    assert gained == [SOLO_ID]
