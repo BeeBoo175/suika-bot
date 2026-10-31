@@ -275,3 +275,11 @@ def test_distillation_defaults_to_the_long_decayed_averaged_recipe():
     assert value_after(distillation.arguments, "--lr-final-fraction") == "0.1"
     assert value_after(distillation.arguments, "--average-decay") == "0.8"
     assert value_after(distillation.arguments, "--keep-weights") == "final"
+
+
+def test_the_data_per_round_does_not_depend_on_the_machine():
+    expert_data, _, warm_up, distillation = build_stages("rebuild-test", 4)
+
+    assert value_after(expert_data.arguments, "--workers") == "22"
+    assert value_after(warm_up.arguments, "--workers") == "23"
+    assert value_after(distillation.arguments, "--workers") == "23"

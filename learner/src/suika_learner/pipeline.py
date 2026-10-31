@@ -34,6 +34,10 @@ REJECTED_EXIT_CODE = 3
 DEFAULT_SEED = 4
 RUNS_DIR = REPO_ROOT / ".cache" / "runs"
 MODELS_DIR = REPO_ROOT / ".cache" / "models"
+# Fixed so that a rebuild does not depend on the machine's core count: each self-play round collects
+# workers x games x steps drops, and the number of dataset shards sets the order of the examples.
+SELF_PLAY_WORKERS = "23"
+DATASET_ARGUMENTS = ("--workers", "22")
 
 IMITATION_ARGUMENTS = (
     "--pairwise",
@@ -57,6 +61,8 @@ IMITATION_ARGUMENTS = (
 )
 # Warm-up: no search targets yet, a strong pull back to the imitation policy, fast learning.
 WARM_UP_ARGUMENTS = (
+    "--workers",
+    SELF_PLAY_WORKERS,
     "--rounds",
     "40",
     "--games",
@@ -85,6 +91,8 @@ WARM_UP_ARGUMENTS = (
 # 53% of dev games past the second watermelon on three seeds (200 rounds: about 47%); the in-run
 # tests only chart progress, so the final weights are kept.
 DISTILL_ARGUMENTS = (
+    "--workers",
+    SELF_PLAY_WORKERS,
     "--rounds",
     "400",
     "--lr-final-fraction",
@@ -254,7 +262,7 @@ def build_stages(
     else:
         imitation_stages = []
     stages = [
-        Stage("expert data", "suika_learner.expert_data", (), dataset),
+        Stage("expert data", "suika_learner.expert_data", DATASET_ARGUMENTS, dataset),
         *imitation_stages,
         Stage("imitation", "suika_learner.imitation", imitation_arguments, imitation),
         Stage(
