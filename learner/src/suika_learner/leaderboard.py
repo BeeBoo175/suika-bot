@@ -1,64 +1,28 @@
 """Reads the game ids of the current suika.world leaderboards.
 
-The leaderboards answer only a signed-in session, so the caller passes the session cookie of their
-own browser. It is sent to suika.world alone, never followed across a redirect and never logged.
+The leaderboards answer only a signed-in session. A browser window with an empty temporary profile
+is opened (`packages/sim/scripts/leaderboard-window.ts`), the person signs in there, and the page
+asks the leaderboards itself: no password, cookie or token reaches this program.
 """
 
 from __future__ import annotations
 
 import json
 import re
-import urllib.error
-import urllib.parse
-import urllib.request
+import subprocess
 from collections.abc import Callable
 
-BOARDS = ("get_singleplayer", "get_coop")
-# The query the site itself sends: a batch of one call without an argument.
-QUERY = urllib.parse.urlencode({"batch": "1", "input": json.dumps({"0": "-1"})})
-BOARD_URL = "https://suika.world/api/trpc/leaderboards.{board}?" + QUERY
-USER_AGENT = "suika-replay-download"
-TIMEOUT_SECONDS = 30
-MAX_ANSWER_BYTES = 5_000_000
+from suika_learner.env_pool import REPO_ROOT, SERVER_SCRIPT, VITE_NODE
+
+WINDOW_SCRIPT = SERVER_SCRIPT.parent / "leaderboard-window.ts"
 # An entry names its game in `lobby_code`, written as a JavaScript or a JSON object key.
 LOBBY_CODE = re.compile(r'lobby_code"?\s*:\s*"([A-Za-z0-9-]{4,36})"')
-NOT_SIGNED_IN = "UNAUTHORIZED"
-SIGN_IN_HINT = "the leaderboard needs a signed-in session: the cookie is missing or has expired"
 
-Ask = Callable[[str, str], str]
+ReadBoards = Callable[[], str]
 
 
 class LeaderboardError(RuntimeError):
-    """The leaderboard could not be read."""
-
-
-class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs) -> None:
-        return None
-
-
-def checked_cookie(cookie: str) -> str:
-    """The cookie header value, refused when empty or unable to be a single header line."""
-    value = cookie.strip()
-    if not value or not value.isprintable() or not value.isascii():
-        raise LeaderboardError(
-            "set SUIKA_COOKIE to your session cookie, as one line of printable text"
-        )
-    return value
-
-
-def ask_site(url: str, cookie: str) -> str:
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Cookie": cookie})
-    opener = urllib.request.build_opener(_RefuseRedirects())
-    try:
-        with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
-            return response.read(MAX_ANSWER_BYTES).decode("utf-8", errors="replace")
-    except urllib.error.HTTPError as error:
-        if error.code == 401:
-            raise LeaderboardError(SIGN_IN_HINT) from None
-        raise LeaderboardError(f"the leaderboard answered with status {error.code}") from None
-    except (urllib.error.URLError, TimeoutError) as error:
-        raise LeaderboardError(f"the leaderboard could not be reached: {error}") from None
+    """The leaderboards could not be read."""
 
 
 def _strings(value: object) -> list[str]:
@@ -82,22 +46,30 @@ def ids_in_answer(answer: str) -> list[str]:
     except json.JSONDecodeError:
         texts = []
     found = [match for text in [answer, *texts] for match in LOBBY_CODE.findall(text)]
-    if found:
-        return list(dict.fromkeys(found))
-    if any(NOT_SIGNED_IN in text for text in [answer, *texts]):
-        raise LeaderboardError(SIGN_IN_HINT)
-    raise LeaderboardError(
-        "no game id in the leaderboard answer; its format may have changed "
-        "(save the leaderboard page and pass it with --from instead)"
+    if not found:
+        raise LeaderboardError(
+            "no game id in the leaderboard answer; its format may have changed "
+            "(save the leaderboard page and pass it with --from instead)"
+        )
+    return list(dict.fromkeys(found))
+
+
+def read_through_window() -> str:
+    """Runs the sign-in window; its progress lines reach the terminal as they come."""
+    command = ["node", str(VITE_NODE), str(WINDOW_SCRIPT)]
+    result = subprocess.run(
+        command, cwd=REPO_ROOT, stdout=subprocess.PIPE, text=True, encoding="utf-8", check=False
     )
+    if result.returncode != 0:
+        raise LeaderboardError("the sign-in window did not deliver the leaderboards")
+    return result.stdout
 
 
-def leaderboard_ids(cookie: str, ask: Ask = ask_site) -> list[str]:
+def leaderboard_ids(read_boards: ReadBoards = read_through_window) -> list[str]:
     """The ids of every game on the solo and the co-op leaderboard."""
-    session = checked_cookie(cookie)
-    found = [
-        game_id
-        for board in BOARDS
-        for game_id in ids_in_answer(ask(BOARD_URL.format(board=board), session))
-    ]
+    try:
+        answers = json.loads(read_boards())["answers"]
+    except (json.JSONDecodeError, KeyError, TypeError) as error:
+        raise LeaderboardError("the sign-in window returned no leaderboards") from error
+    found = [game_id for answer in answers for game_id in ids_in_answer(answer)]
     return list(dict.fromkeys(found))

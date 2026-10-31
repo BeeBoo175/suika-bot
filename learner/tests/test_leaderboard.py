@@ -2,12 +2,7 @@ import json
 
 import pytest
 
-from suika_learner.leaderboard import (
-    LeaderboardError,
-    checked_cookie,
-    ids_in_answer,
-    leaderboard_ids,
-)
+from suika_learner.leaderboard import LeaderboardError, ids_in_answer, leaderboard_ids
 
 SOLO_ID = "99bab144-3d65-9300-ab37-a0b360e8bae5"
 
@@ -31,33 +26,20 @@ def test_plain_json_entries_are_read_too():
     assert ids_in_answer(body) == ["RJSHKI0XO3"]
 
 
-def test_a_signed_out_answer_says_so():
-    signed_out = json.dumps(
-        [{"error": '{message:"Not Logged In",code:-32001,data:{code:"UNAUTHORIZED"}}'}]
-    )
-
-    with pytest.raises(LeaderboardError, match="signed-in"):
-        ids_in_answer(signed_out)
-
-
 def test_an_unknown_format_is_reported():
     with pytest.raises(LeaderboardError, match="format"):
         ids_in_answer(answer("{data:[]}"))
 
 
-def test_both_boards_are_asked_with_the_session_cookie():
-    asked = []
+def test_the_ids_of_both_boards_are_joined():
+    boards = [answer(f'{{lobby_code:"{SOLO_ID}"}}'), answer('{lobby_code:"RJSHKI0XO3"}')]
 
-    def ask(url: str, cookie: str) -> str:
-        asked.append((url.split("leaderboards.")[1].split("?")[0], cookie))
-        game = "RJSHKI0XO3" if "coop" in url else SOLO_ID
-        return answer(f'{{lobby_code:"{game}"}}')
+    found = leaderboard_ids(lambda: json.dumps({"answers": boards}))
 
-    assert leaderboard_ids("  session=abc \n", ask) == [SOLO_ID, "RJSHKI0XO3"]
-    assert asked == [("get_singleplayer", "session=abc"), ("get_coop", "session=abc")]
+    assert found == [SOLO_ID, "RJSHKI0XO3"]
 
 
-@pytest.mark.parametrize("cookie", ["", "a=1\r\nHost: elsewhere", "a=é"])
-def test_a_cookie_that_cannot_be_one_header_is_refused(cookie: str):
-    with pytest.raises(LeaderboardError, match="cookie"):
-        checked_cookie(cookie)
+@pytest.mark.parametrize("output", ["", "{}", "[1]"])
+def test_a_window_that_delivers_nothing_is_reported(output: str):
+    with pytest.raises(LeaderboardError, match="no leaderboards"):
+        leaderboard_ids(lambda: output)
