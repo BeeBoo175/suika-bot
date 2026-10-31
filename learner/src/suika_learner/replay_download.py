@@ -1,10 +1,17 @@
 """Downloads recorded suika.world games, the input of the pipeline's expert data stage.
 
-The games belong to their players and are not part of the repository. By default the games named
-in `learner/expert-replays.sha256` are fetched and checked against it; game ids or game links
-given on the command line are fetched instead. Links come from the site's leaderboard and history
-pages, which need an account, while a replay itself is public.
-Usage: cd learner; uv run suika-replays [game id or link ...]
+The games belong to their players and are not part of the repository.
+
+- With no arguments the pinned set is fetched: the files named in `learner/expert-replays.sha256`,
+  checked against it, using the full game ids in `learner/expert-replay-ids.txt` (a solo file
+  carries only the first part of its id). A replay is fetched by id, so the set stays the same
+  however the leaderboard changes.
+- Newer games are given as ids, game links, or `--from` files such as a saved leaderboard page
+  (the page needs an account, a replay itself is public). They go to `.cache/inputs/extra`, away
+  from the pinned set, because the pipeline trains on every file in its replay folders;
+  `--add-to-dataset` puts them there on purpose.
+
+Usage: cd learner; uv run suika-replays [game id or link ...] [--from <saved page or list>]
 """
 
 from __future__ import annotations
@@ -28,22 +35,41 @@ from suika_learner.log import Log
 SOURCE = "replays"
 REPLAY_URL = "https://replays.suika.world/{game_id}"
 MANIFEST = REPO_ROOT / "learner" / "expert-replays.sha256"
-SOLO_DIRECTORY, COOP_DIRECTORY = REPLAY_DIRECTORIES
-GAME_ID = re.compile(r"[A-Za-z0-9]{4,32}")
-GAME_LINK = re.compile(r"suika\.world/(?:game/|play/)?([A-Za-z0-9]{4,32})(?:/replay)?/?(?:\?.*)?$")
-# A file name may carry a local note after the id, as in `<id>-top.bin`.
-NAME_SUFFIX = "-"
+GAME_IDS = REPO_ROOT / "learner" / "expert-replay-ids.txt"
+EXTRA_DIRECTORIES = (
+    Path(".cache/inputs/extra/replays"),
+    Path(".cache/inputs/extra/replays-coop"),
+)
+UUID_PATTERN = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+# A lobby code, or the UUID of a solo game.
+ID_PATTERN = rf"(?:{UUID_PATTERN}|[A-Za-z0-9]{{4,32}})"
+GAME_ID = re.compile(ID_PATTERN)
+GAME_LINK = re.compile(rf"suika\.world/(?:game/|play/)?({ID_PATTERN})(?:/replay)?/?(?:\?.*)?$")
+# Ids inside any text: links as a saved page writes them, bare solo ids, and lines holding a lobby
+# code with an optional score before it. A bare word elsewhere is never taken for a code.
+TEXT_ID = re.compile(
+    rf"/game/(?P<linked>{ID_PATTERN})"
+    rf"|(?<![0-9A-Za-z-])(?P<solo>{UUID_PATTERN})(?![0-9A-Za-z-])"
+    r"|^[ \t]*(?:\d+[ \t]+)?(?P<code>[A-Z0-9]{10})[ \t\r]*$",
+    re.MULTILINE,
+)
+# A file is named by the part of its id before the first hyphen, sometimes followed by a local
+# note, as in `<id>-top.bin`.
+NAME_SEPARATOR = "-"
 USER_AGENT = "suika-replay-download"
 TIMEOUT_SECONDS = 30
 PAUSE_SECONDS = 0.5
 MAX_REPLAY_BYTES = 1_000_000
 
 Fetch = Callable[[str], bytes]
+# The folders for solo and for co-op games.
+Folders = tuple[Path, Path]
 
 
 @dataclass(frozen=True)
 class Wanted:
-    game_id: str
+    # None for a listed file whose full game id is not recorded.
+    game_id: str | None
     # Where the manifest keeps the file and what it must contain; None for a game it does not list.
     path: Path | None = None
     checksum: str | None = None
@@ -59,8 +85,28 @@ def game_id_of(argument: str) -> str:
     raise ValueError(f"not a game id or suika.world game link: {argument!r}")
 
 
-def read_manifest(path: Path) -> list[Wanted]:
-    """The games of a `sha256sum` list whose paths lie in the replay folders."""
+def game_ids_in(text: str) -> list[str]:
+    """Every game id found in `text`, once each, in order of appearance."""
+    found = [match[match.lastgroup] for match in TEXT_ID.finditer(text)]
+    return list(dict.fromkeys(found))
+
+
+def file_stem(game_id: str) -> str:
+    return game_id.split(NAME_SEPARATOR)[0]
+
+
+def read_game_ids(path: Path) -> dict[str, str]:
+    """The listed full game ids by the name their file carries."""
+    ids = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            game_id = game_id_of(line.strip())
+            ids[file_stem(game_id)] = game_id
+    return ids
+
+
+def read_manifest(path: Path, ids: dict[str, str]) -> list[Wanted]:
+    """The files of a `sha256sum` list whose paths lie in the replay folders."""
     wanted = []
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
@@ -69,9 +115,15 @@ def read_manifest(path: Path) -> list[Wanted]:
         relative = PurePosixPath(name.strip())
         if Path(relative.parent) not in REPLAY_DIRECTORIES or relative.suffix != ".bin":
             raise ValueError(f"unexpected path in {path.name}: {name!r}")
-        game_id = game_id_of(relative.stem.split(NAME_SUFFIX)[0])
-        wanted.append(Wanted(game_id, Path(relative), checksum))
+        wanted.append(Wanted(ids.get(file_stem(relative.stem)), Path(relative), checksum))
     return wanted
+
+
+def unlisted_files(games: list[Wanted], root: Path) -> list[Path]:
+    """Files in the dataset's folders that the pinned list does not name."""
+    listed = {root / game.path for game in games if game.path is not None}
+    found = [path for folder in REPLAY_DIRECTORIES for path in (root / folder).glob("*.bin")]
+    return sorted(set(found) - listed)
 
 
 def board_count(replay: bytes) -> int:
@@ -95,16 +147,24 @@ def fetch_replay(url: str) -> bytes:
     return data
 
 
-def save_replay(wanted: Wanted, root: Path, fetch: Fetch) -> bool:
-    """Fetches one game into its replay folder; False when an intact copy is already there."""
+def save_replay(wanted: Wanted, root: Path, fetch: Fetch, folders: Folders) -> bool:
+    """Fetches one game; False when it is already there.
+
+    A listed game goes to its listed path. A newer one goes to the folder of `folders` that fits
+    its boards, unless the dataset or that destination already holds a file of its name.
+    """
     if wanted.path is not None and _matches(root / wanted.path, wanted.checksum):
         return False
+    if wanted.path is None and _is_present(wanted.game_id, root, folders):
+        return False
+    if wanted.game_id is None:
+        raise ValueError(f"no full game id is listed for {wanted.path}")
     data = fetch(REPLAY_URL.format(game_id=wanted.game_id))
     boards = board_count(data)
     if wanted.checksum is not None and hashlib.sha256(data).hexdigest() != wanted.checksum:
         raise ValueError("the downloaded file does not match the listed checksum")
-    folder = SOLO_DIRECTORY if boards == 1 else COOP_DIRECTORY
-    output = root / (wanted.path or folder / f"{wanted.game_id}.bin")
+    folder = folders[0] if boards == 1 else folders[1]
+    output = root / (wanted.path or folder / f"{file_stem(wanted.game_id)}.bin")
     output.parent.mkdir(parents=True, exist_ok=True)
     unfinished = output.with_name(f"{output.name}.part")
     unfinished.write_bytes(data)
@@ -116,38 +176,92 @@ def _matches(path: Path, checksum: str | None) -> bool:
     return path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == checksum
 
 
+def _is_present(game_id: str, root: Path, folders: Folders) -> bool:
+    stem = file_stem(game_id)
+    return any(
+        file_stem(path.stem) == stem
+        for folder in {*REPLAY_DIRECTORIES, *folders}
+        for path in (root / folder).glob(f"{stem}*.bin")
+    )
+
+
 def download(
-    games: list[Wanted], root: Path, log: Log, fetch: Fetch = fetch_replay, pause: float = 0.0
+    games: list[Wanted],
+    root: Path,
+    log: Log,
+    fetch: Fetch = fetch_replay,
+    pause: float = 0.0,
+    folders: Folders = EXTRA_DIRECTORIES,
 ) -> list[str]:
     """Fetches every game, carrying on after a failure; returns the ids that failed."""
     failed = []
     saved = 0
     for wanted in games:
         try:
-            if save_replay(wanted, root, fetch):
+            if save_replay(wanted, root, fetch, folders):
                 saved += 1
                 time.sleep(pause)
         except (urllib.error.URLError, TimeoutError, ValueError) as error:
-            log.info(SOURCE, f"{wanted.game_id} failed: {error}")
-            failed.append(wanted.game_id)
+            label = wanted.game_id or wanted.path.stem
+            log.info(SOURCE, f"{label} failed: {error}")
+            failed.append(label)
     present = len(games) - saved - len(failed)
     log.info(SOURCE, f"{saved} downloaded, {present} already there, {len(failed)} failed")
     return failed
 
 
+def newer_games(arguments: list[str], sources: list[Path]) -> list[Wanted]:
+    """The games named on the command line and in the `--from` files, once each."""
+    ids = [game_id_of(argument) for argument in arguments]
+    for source in sources:
+        found = game_ids_in(source.read_text(encoding="utf-8", errors="replace"))
+        if not found:
+            raise ValueError(f"no game id found in {source}")
+        ids.extend(found)
+    return [Wanted(game_id) for game_id in dict.fromkeys(ids)]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("games", nargs="*", help="game ids or links (default: the checksum list)")
+    parser.add_argument("games", nargs="*", help="game ids or links of newer games")
+    parser.add_argument(
+        "--from",
+        dest="sources",
+        type=Path,
+        action="append",
+        default=[],
+        help="a saved page or text file holding game links or ids, repeatable",
+    )
+    parser.add_argument(
+        "--add-to-dataset",
+        action="store_true",
+        help="save newer games where the pipeline reads them, which changes the training data",
+    )
     parser.add_argument("--manifest", type=Path, default=MANIFEST)
+    parser.add_argument("--ids", type=Path, default=GAME_IDS, help="full ids of listed files")
     args = parser.parse_args()
+    log = Log()
+    newer = bool(args.games or args.sources)
+    if args.add_to_dataset and not newer:
+        parser.error("--add-to-dataset needs ids, links or --from")
     try:
-        if args.games:
-            games = [Wanted(game_id_of(argument)) for argument in args.games]
+        if newer:
+            games = newer_games(args.games, args.sources)
         else:
-            games = read_manifest(args.manifest)
+            games = read_manifest(args.manifest, read_game_ids(args.ids))
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    if download(games, REPO_ROOT, Log(), pause=PAUSE_SECONDS):
+    folders = REPLAY_DIRECTORIES if args.add_to_dataset else EXTRA_DIRECTORIES
+    failed = download(games, REPO_ROOT, log, pause=PAUSE_SECONDS, folders=folders)
+    if not newer:
+        extra = unlisted_files(games, REPO_ROOT)
+        if extra:
+            log.info(
+                SOURCE,
+                f"{len(extra)} files in the replay folders are not in the pinned list, so the "
+                f"dataset differs from it: {', '.join(path.name for path in extra[:10])}",
+            )
+    if failed:
         raise SystemExit(1)
 
 
