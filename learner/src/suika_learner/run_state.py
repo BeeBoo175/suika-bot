@@ -75,6 +75,8 @@ class Snapshot:
     counters: dict[str, float]
     chunk_log: list[tuple[int, int]]
     ring: dict[str, Any] | None
+    # The running weight average; None for a run without one and in older snapshots.
+    averaged: dict[str, Any] | None = None
 
 
 def training_settings(arguments: dict[str, Any]) -> dict[str, Any]:
@@ -230,6 +232,7 @@ class RunPersistence:
     buffer: TransitionBuffer
     generators: dict[str, np.random.Generator]
     ring: NearDeathRing | None
+    averaged: torch.nn.Module | None = None
     chunks: ChunkStore = field(init=False)
     chunk_log: list[tuple[int, int]] = field(default_factory=list)
 
@@ -245,6 +248,9 @@ class RunPersistence:
         self.online.load_state_dict(snapshot.online)
         self.target.load_state_dict(snapshot.target)
         self.optimizer.load_state_dict(snapshot.optimizer)
+        if self.averaged is not None:
+            # A snapshot without an average restarts it from the live weights.
+            self.averaged.load_state_dict(snapshot.averaged or snapshot.online)
         torch.set_rng_state(snapshot.torch_rng)
         for name, generator in self.generators.items():
             restore_generator(generator, snapshot.generators[name])
@@ -278,6 +284,7 @@ class RunPersistence:
                 counters=counters,
                 chunk_log=self.chunk_log,
                 ring=self.ring.snapshot() if self.ring is not None else None,
+                averaged=None if self.averaged is None else self.averaged.state_dict(),
             ),
         )
         self.chunks.prune(set(kept))

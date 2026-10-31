@@ -630,6 +630,17 @@ def _soft_reset_due(round_number: int, every: int) -> bool:
     return every > 0 and round_number % every == every // 2
 
 
+def _final_network(
+    online: PolicyValueNet, averaged: PolicyValueNet | None, decay: float
+) -> PolicyValueNet:
+    """The weights a finished run keeps: the live ones, or their running average with the last
+    round included, whose updates end after the training loop took its last average."""
+    if averaged is None:
+        return online
+    blend_into(averaged, online, decay)
+    return averaged
+
+
 def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
     """Runs the training; returns True when it paused (state saved), False when it finished."""
     torch.manual_seed(args.seed)
@@ -732,6 +743,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
         sp_pool,
         {"rng": rng, "learner": learner_rng, "sampler": sampler_rng},
         near_death_ring,
+        averaged,
     )
     resumed = persistence.restore()
     gate = _gate_policy(args)
@@ -786,9 +798,6 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
             promoted = bool(resumed[1].get("promoted", 0.0))
             actor.load_state_dict(online.state_dict())
             actor.eval()
-            if averaged is not None:
-                # The average is not part of a snapshot; it rebuilds over the next few rounds.
-                averaged.load_state_dict(online.state_dict())
             log.info(SOURCE, f"resumed after round {resumed[0]}; best consistency {best_mean:.1f}")
         else:
             save_network(online, run_dir / BEST_FILE, {"round": 0, "init": str(args.init)})
@@ -947,8 +956,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
         log.info(SOURCE, f"paused before round {last_round}; run the same command to resume")
         return True
     if args.keep_weights == KEEP_FINAL and not stop_reason.startswith("rejected"):
-        # The learner's newest weights, which include the updates of the last round.
-        final_network = averaged if averaged is not None else online
+        final_network = _final_network(online, averaged, args.average_decay)
         save_network(final_network, run_dir / BEST_FILE, {"round": last_round, "final": True})
     log.info(
         SOURCE,

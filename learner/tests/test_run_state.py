@@ -120,6 +120,30 @@ def test_a_resumed_buffer_overwrites_its_oldest_row_first(tmp_path: Path):
     assert sorted(second.buffer.returns_n.tolist()) == sorted(first.buffer.returns_n.tolist())
 
 
+def test_a_resumed_run_keeps_its_weight_average(tmp_path: Path):
+    first = persistence(tmp_path)
+    first.averaged = nn.Linear(3, 2)
+    first.save(1, {})
+    second = persistence(tmp_path)
+    second.averaged = nn.Linear(3, 2)
+
+    second.restore()
+
+    assert torch.equal(second.averaged.weight, first.averaged.weight)
+    assert not torch.equal(second.averaged.weight, second.online.weight)
+
+
+def test_a_snapshot_without_an_average_starts_it_from_the_live_weights(tmp_path: Path):
+    first = persistence(tmp_path)
+    first.save(1, {})
+    second = persistence(tmp_path)
+    second.averaged = nn.Linear(3, 2)
+
+    second.restore()
+
+    assert torch.equal(second.averaged.weight, first.online.weight)
+
+
 def test_the_snapshot_before_the_latest_is_used_when_the_latest_is_unreadable(tmp_path: Path):
     run = persistence(tmp_path)
     fill(run, rounds=2)

@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from suika_learner.afterstate import _soft_reset_due
+from suika_learner.afterstate import _final_network, _soft_reset_due
 from suika_learner.weight_average import blend_into, scheduled_learning_rate, soft_reset
 
 
@@ -12,6 +12,19 @@ class _Holder(torch.nn.Module):
         super().__init__()
         self.weight = torch.nn.Parameter(torch.full((3,), weight))
         self.register_buffer("counter", torch.tensor(counter))
+
+
+def test_the_final_average_includes_the_last_round():
+    online, averaged = torch.nn.Linear(1, 1), torch.nn.Linear(1, 1)
+    with torch.no_grad():
+        online.weight.fill_(1.0)
+        averaged.weight.fill_(0.0)
+
+    kept = _final_network(online, averaged, 0.75)
+
+    assert kept is averaged
+    assert kept.weight.item() == pytest.approx(0.25)
+    assert _final_network(online, None, 0.0) is online
 
 
 def test_blend_moves_the_average_a_share_toward_the_online_weights():
