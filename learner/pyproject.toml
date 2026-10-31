@@ -20,6 +20,7 @@ dev = [
 [project.scripts]
 suika-throughput = "suika_learner.throughput:main"
 suika-expert-data = "suika_learner.expert_data:main"
+suika-replays = "suika_learner.replay_download:main"
 suika-imitate = "suika_learner.imitation:main"
 suika-play-check = "suika_learner.play_check:main"
 suika-practice = "suika_learner.practice:main"
