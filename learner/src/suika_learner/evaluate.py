@@ -17,9 +17,9 @@ from suika_learner.log import Log
 from suika_learner.model import load_network, pick_device
 from suika_learner.play_check import GameRecord, play
 from suika_learner.search import SearchConfig, search_policy
+from suika_learner.seed_ranges import DEV_FIRST_SEED
 
 SOURCE = "evaluate"
-DEV_FIRST_SEED = 300_000
 DEV_GAMES = 512
 DEFAULT_MAX_DROPS = 2_000
 GAMES_PER_WORKER = 2

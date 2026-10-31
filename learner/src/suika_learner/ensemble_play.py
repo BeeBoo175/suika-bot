@@ -20,8 +20,8 @@ from suika_learner.model import load_network, pick_device
 from suika_learner.play_check import play
 from suika_learner.rollout import RewardConfig
 from suika_learner.search import SearchConfig, search_policy
+from suika_learner.seed_ranges import DEV_FIRST_SEED
 
-DEV_FIRST_SEED = 300_000
 MAX_DROPS = 2000
 
 

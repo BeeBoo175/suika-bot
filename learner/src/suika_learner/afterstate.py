@@ -65,6 +65,7 @@ from suika_learner.run_state import (
     training_settings,
 )
 from suika_learner.search import SearchConfig, search_policy, search_policy_with_targets
+from suika_learner.seed_ranges import IN_RUN_TEST_FIRST_SEED, selfplay_first_seed
 from suika_learner.starts import (
     MELON_RING_CAPACITY,
     NEAR_DEATH_MAX_BEFORE,
@@ -90,7 +91,7 @@ from suika_learner.weight_choice import KEEP_BEST, KEEP_CHOICES, KEEP_FINAL, jud
 SOURCE = "afterstate"
 # Written only when a run ends normally; `best.pt` exists from round 0 and cannot show completion.
 FINISHED_FILE = "finished.txt"
-EVAL_FIRST_SEED = 200_000
+EVAL_FIRST_SEED = IN_RUN_TEST_FIRST_SEED
 
 
 @dataclass(frozen=True)
@@ -745,7 +746,7 @@ def _run_afterstate(args: argparse.Namespace, run_dir: Path, log: Log) -> bool:
                 f"{directory} has no {TESTS_FILE}; rerun the reference with this version"
             )
     promoted = False
-    next_seed = args.seed * 100_000 + 1
+    next_seed = selfplay_first_seed(args.seed)
     no_gain = 0
     best_mean = 0.0
     first_round = 1
