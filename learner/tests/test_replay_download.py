@@ -13,7 +13,7 @@ from suika_learner.replay_download import (
     parse_arguments,
 )
 
-SOLO_ID = "99bab144-3d65-9300-ab37-a0b360e8bae5"
+SOLO_ID = "11111111-2222-4333-8444-555555555555"
 
 
 def replay(boards: int) -> bytes:
@@ -23,17 +23,17 @@ def replay(boards: int) -> bytes:
 @pytest.mark.parametrize(
     "argument",
     [
-        "99bab144",
-        "https://suika.world/game/99bab144",
-        "https://suika.world/game/99bab144/replay",
-        "https://replays.suika.world/99bab144",
+        "11111111",
+        "https://suika.world/game/11111111",
+        "https://suika.world/game/11111111/replay",
+        "https://replays.suika.world/11111111",
     ],
 )
 def test_ids_and_links_name_the_same_game(argument: str):
-    assert game_id_of(argument) == "99bab144"
+    assert game_id_of(argument) == "11111111"
 
 
-@pytest.mark.parametrize("argument", ["../etc", "https://example.com/game/99bab144", ""])
+@pytest.mark.parametrize("argument", ["../etc", "https://example.com/game/11111111", ""])
 def test_anything_else_is_rejected(argument: str):
     with pytest.raises(ValueError):
         game_id_of(argument)
@@ -48,16 +48,16 @@ def test_a_saved_leaderboard_page_yields_each_game_once():
     page = f"""
     <h1>LEADERBOARD SINGLEPLAYER</h1>
     <a href="/game/{SOLO_ID}/replay">View</a> <a href="/game/{SOLO_ID}">again</a>
-    <a href="https://suika.world/game/RJSHKI0XO3/replay">co-op</a>
-    8f834bab-51f5-46bb-8551-1b98c8f66523
-33437 KRFETUFG66
+    <a href="https://suika.world/game/AAAA1111BB/replay">co-op</a>
+    66666666-7777-4888-9999-000000000000
+33437 CCCC2222DD
 """
 
     assert game_ids_in(page) == [
         SOLO_ID,
-        "RJSHKI0XO3",
-        "8f834bab-51f5-46bb-8551-1b98c8f66523",
-        "KRFETUFG66",
+        "AAAA1111BB",
+        "66666666-7777-4888-9999-000000000000",
+        "CCCC2222DD",
     ]
 
 

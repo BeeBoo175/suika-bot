@@ -3,13 +3,13 @@
 The pipeline needs nothing downloaded: the repository comes with the recorded games it was built
 on. This fetches other games, to train on what the site holds now.
 
-- `--sign-in` opens a browser window; sign in there and every game on the current leaderboards is
-  fetched (the leaderboards need an account, a replay itself is public).
-- Game ids, game links, or `--from` files such as a saved leaderboard page work without it.
+- The current leaderboards need an account: `--bookmark` makes a page offering a bookmark which,
+  clicked on your signed-in suika.world tab, saves their games' links to a file for `--from`.
+- Game ids, game links and `--from` files work without an account, as a replay itself is public.
 
 The files keep the ids of their players, so do not publish them. To train on them:
 `uv run suika-expert-data --replays ../.cache/inputs/leaderboard`, then run the pipeline.
-Usage: cd learner; uv run suika-replays --sign-in
+Usage: cd learner; uv run suika-replays --bookmark
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from suika_learner.env_pool import REPO_ROOT
-from suika_learner.leaderboard import LeaderboardError, leaderboard_ids
+from suika_learner.leaderboard_bookmark import write_bookmark_page
 from suika_learner.log import Log
 
 SOURCE = "replays"
@@ -140,9 +140,9 @@ def parse_arguments(arguments: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("games", nargs="*", help="game ids or links")
     parser.add_argument(
-        "--sign-in",
+        "--bookmark",
         action="store_true",
-        help="open a browser window, sign in there and fetch the current leaderboards",
+        help="make the page offering the bookmark that saves the current leaderboards",
     )
     parser.add_argument(
         "--from",
@@ -154,9 +154,9 @@ def parse_arguments(arguments: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--output", type=Path, default=DOWNLOADS, help="folder for the replays")
     parsed = parser.parse_args(arguments)
-    if not (parsed.games or parsed.sources or parsed.sign_in):
+    if not (parsed.games or parsed.sources or parsed.bookmark):
         parser.error(
-            "name games, pass --from or use --sign-in; the recorded games the pipeline uses are "
+            "name games, pass --from or use --bookmark; the recorded games the pipeline uses are "
             "already in the repository"
         )
     return parsed
@@ -165,11 +165,14 @@ def parse_arguments(arguments: list[str] | None = None) -> argparse.Namespace:
 def main() -> None:
     args = parse_arguments()
     log = Log()
+    if args.bookmark:
+        page = write_bookmark_page()
+        log.info(SOURCE, f"open {page} in your browser and follow its steps")
+    if not (args.games or args.sources):
+        return
     try:
         game_ids = named_games(args.games, args.sources)
-        if args.sign_in:
-            game_ids = list(dict.fromkeys([*game_ids, *leaderboard_ids()]))
-    except (OSError, ValueError, LeaderboardError) as error:
+    except (OSError, ValueError) as error:
         raise SystemExit(f"error: {error}") from None
     failed = download(game_ids, args.output, log, pause=PAUSE_SECONDS)
     log.info(
