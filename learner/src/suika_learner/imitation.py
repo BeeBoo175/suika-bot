@@ -432,6 +432,17 @@ def main() -> None:
     parser.add_argument("--pairwise", action="store_true")
     parser.add_argument("--edge-values", action="store_true")
     parser.add_argument("--column-attn", action="store_true")
+    parser.add_argument(
+        "--rich-columns",
+        action=argparse.BooleanOptionalAction,
+        help="the wider per-column inputs; follows --column-attn when not given",
+    )
+    parser.add_argument(
+        "--raycast",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="give the column head what the drop raycast finds",
+    )
     parser.add_argument("--queue-in-encoder", action="store_true")
     parser.add_argument("--dropout", type=float, default=0.0)
     parser.add_argument("--label-sigma", type=float, default=0.0)
@@ -528,6 +539,8 @@ def main() -> None:
         edge_values=args.edge_values,
         dropout=args.dropout,
         column_attn=args.column_attn,
+        rich_columns=args.rich_columns,
+        raycast=args.raycast,
         queue_in_encoder=args.queue_in_encoder,
         aux_dim=args.aux_chunk * data.layout.columns + (2 if args.aux_soon else 0),
     )

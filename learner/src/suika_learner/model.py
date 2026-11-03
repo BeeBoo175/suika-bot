@@ -79,6 +79,11 @@ class NetworkConfig:
     edge_values: bool = False
     dropout: float = 0.0
     column_attn: bool = False
+    # The wider set of per-column inputs. Unset means it follows `column_attn`, as in checkpoints
+    # saved before the two could be chosen apart.
+    rich_columns: bool | None = None
+    # False blanks everything the drop raycast tells the column head, leaving only the position.
+    raycast: bool = True
     queue_in_encoder: bool = False
     # Game stages the value tells apart by how many watermelons are on the board (0, 1, ...,
     # capped at `value_stages - 1`); 1 keeps a single value head.
@@ -87,6 +92,10 @@ class NetworkConfig:
     melon_head: bool = False
     # Outputs of a training-only head for planning targets (see expert_labels.py); 0 for none.
     aux_dim: int = 0
+
+    def __post_init__(self) -> None:
+        if self.rich_columns is None:
+            object.__setattr__(self, "rich_columns", self.column_attn)
 
 
 class ColumnInteractionHead(nn.Module):
@@ -170,7 +179,7 @@ class PolicyValueNet(nn.Module):
             self.encoder = None
         else:
             block = nn.TransformerEncoderLayer(
-                width, config.heads, 2 * width, dropout=0.0, batch_first=True
+                width, config.heads, 2 * width, dropout=config.dropout, batch_first=True
             )
             self.encoder = nn.TransformerEncoder(block, config.layers, enable_nested_tensor=False)
             self.pairwise_encoder = None
@@ -184,16 +193,15 @@ class PolicyValueNet(nn.Module):
             nn.ReLU(),
         )
         self.policy = nn.Linear(config.hidden, layout.columns)
+        column_scalars = COLUMN_LOCAL_SCALARS_RICH if config.rich_columns else COLUMN_LOCAL_SCALARS
+        column_inputs = config.hidden + 2 * width + column_scalars
         if config.column_attn:
             self.column_head = ColumnInteractionHead(
-                config.hidden + 2 * width + COLUMN_LOCAL_SCALARS_RICH,
-                width,
-                config.heads,
-                dropout=config.dropout,
+                column_inputs, width, config.heads, dropout=config.dropout
             )
         else:
             self.column_head = nn.Sequential(
-                nn.Linear(config.hidden + 2 * width + COLUMN_LOCAL_SCALARS, width),
+                nn.Linear(column_inputs, width),
                 nn.ReLU(),
                 nn.Linear(width, 1),
             )
@@ -496,7 +504,7 @@ class PolicyValueNet(nn.Module):
             sin_theta,
             col_pos,
         ]
-        if self.config.column_attn:
+        if self.config.rich_columns:
             held_col = held.unsqueeze(1)
             smaller_fruit = ((types < held_col) & (present > 0.5)).float()
             larger_fruit = ((types > held_col) & (present > 0.5)).float()
@@ -517,6 +525,12 @@ class PolicyValueNet(nn.Module):
                 ]
             )
         scalars = torch.stack(scalar_list, dim=-1)
+        if not self.config.raycast:
+            position_only = torch.zeros_like(scalars[0, 0])
+            position_only[COLUMN_LOCAL_SCALARS - 1] = 1.0
+            scalars = scalars * position_only
+            col_near_encoded = torch.zeros_like(col_near_encoded)
+            col_surface_encoded = torch.zeros_like(col_surface_encoded)
         expanded_global = features.unsqueeze(1).expand(-1, columns, -1)
         col_input = torch.cat(
             [expanded_global, col_near_encoded, col_surface_encoded, scalars], dim=-1

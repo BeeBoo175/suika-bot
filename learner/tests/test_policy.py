@@ -314,3 +314,39 @@ def test_the_settings_of_an_absent_outcome_head_are_ignored():
 def test_a_checkpoint_with_an_outcome_head_is_refused():
     with pytest.raises(ValueError, match="outcome head"):
         network_config({"outcome_head": True, "outcome_weight": 1.0})
+
+
+def test_the_column_inputs_follow_the_column_head_unless_chosen_apart():
+    assert NetworkConfig(column_attn=True).rich_columns is True
+    assert NetworkConfig().rich_columns is False
+    assert NetworkConfig(rich_columns=True).column_attn is False
+    assert network_config({"column_attn": True}) == NetworkConfig(column_attn=True)
+
+
+def test_a_plain_column_head_can_read_the_wide_inputs():
+    config = NetworkConfig(width=32, layers=1, heads=4, hidden=64, rich_columns=True)
+    network = PolicyValueNet(LAYOUT, config).eval()
+
+    logits, _ = network(torch.from_numpy(np.stack([observation([(3, 0.1, 0.39)])])))
+
+    assert logits.shape == (1, LAYOUT.columns)
+
+
+@pytest.mark.parametrize("column_attn", [False, True])
+def test_without_the_raycast_the_column_head_sees_only_each_position(column_attn: bool):
+    config = NetworkConfig(
+        width=32, layers=1, heads=4, hidden=64, column_attn=column_attn, raycast=False
+    )
+    network = PolicyValueNet(LAYOUT, config).eval()
+    seen: list[torch.Tensor] = []
+    network.column_head.register_forward_pre_hook(lambda _, inputs: seen.append(inputs[0]))
+    rows = np.stack([observation([(6, 0.05, 0.35), (2, 0.14, 0.39)], held=4)])
+
+    network(torch.from_numpy(rows))
+
+    per_column = seen[0][0, :, config.hidden :]
+    positions = torch.linspace(0.0, 1.0, LAYOUT.columns)
+    position_slot = 2 * config.width + 8
+    torch.testing.assert_close(per_column[:, position_slot], positions)
+    per_column[:, position_slot] = 0
+    assert not per_column.any()
