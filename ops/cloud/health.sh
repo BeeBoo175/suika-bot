@@ -38,7 +38,11 @@ now=$(date +%s)
 for line in "${running[@]:-}"; do
   [ -n "$line" ] || continue
   command=${line#*] }
-  name=$(awk '{for (i = 1; i <= NF; i++) if ($i ~ /run_job\.sh$/) print $(i + 1)}' <<< "$command")
+  name=$(awk '{for (i = 1; i <= NF; i++) {
+      if ($i ~ /run_job\.sh$/) print $(i + 1)
+      if ($i == "--recipe") recipe = $(i + 1)
+      if ($i == "--seed") seed = $(i + 1) }}
+    END { if (recipe != "") print recipe "-s" seed }' <<< "$command")
   if [ -z "$name" ]; then
     say INFO "running (not a training job): $(cut -c1-90 <<< "$command")"
     continue

@@ -6,7 +6,8 @@ import pytest
 from suika_learner import pipeline
 from suika_learner.afterstate import FINISHED_FILE
 from suika_learner.log import Log
-from suika_learner.pipeline import Stage, build_stages, final_model, parse_settings, run_stages
+from suika_learner.pipeline import run_stages
+from suika_learner.pipeline_stages import Stage, build_stages, final_model, parse_settings
 from suika_learner.run_state import PAUSED_EXIT_CODE
 
 

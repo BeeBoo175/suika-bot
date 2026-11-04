@@ -95,6 +95,8 @@ ADDED_SETTING_DEFAULTS = {
     "expert_games": "all",
     "keep_weights": "best",
     "teacher_models": "None",
+    "rich_columns": "None",
+    "raycast": "True",
 }
 
 
