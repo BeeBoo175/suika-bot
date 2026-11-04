@@ -75,3 +75,12 @@ def test_a_failed_half_leaves_no_joined_file(tmp_path: Path, monkeypatch):
         run_parts(args)
 
     assert not output.exists()
+
+
+@pytest.mark.parametrize("flags", [["--random"], ["--board-value", "value.json"]])
+def test_each_half_is_given_the_reference_player(flags: list[str]):
+    args = parse_arguments(["--model", "m.pt", "--output", "r.jsonl", "--halves", "2", *flags])
+
+    for _, command in part_commands(args):
+        part = parse_arguments(command[3:])
+        assert (part.random, part.board_value) == (args.random, args.board_value)

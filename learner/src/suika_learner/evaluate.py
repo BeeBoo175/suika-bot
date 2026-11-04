@@ -22,9 +22,16 @@ from pathlib import Path
 import torch
 
 from suika_learner.env_pool import EnvPool
+from suika_learner.heuristic_value import load_board_value
 from suika_learner.log import Log
 from suika_learner.model import PolicyValueNet, load_network, pick_device
-from suika_learner.play_check import GameRecord, Policy, greedy_policy, play
+from suika_learner.play_check import (
+    GameRecord,
+    Policy,
+    greedy_policy,
+    play,
+    random_policy,
+)
 from suika_learner.search import SearchConfig, search_policy
 from suika_learner.seed_ranges import DEV_FIRST_SEED
 
@@ -54,10 +61,11 @@ def meta_path(output: Path) -> Path:
 
 def write_meta(args: argparse.Namespace, seconds: float, drops: int) -> None:
     """Records what produced the games of `args.output`, for the report and for reruns."""
-    settings = {key: value for key, value in vars(args).items() if not isinstance(value, Path)}
+    settings = {
+        key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()
+    }
     meta = {
         **settings,
-        "model": str(args.model),
         "modelSha256": hashlib.sha256(args.model.read_bytes()).hexdigest(),
         "device": str(pick_device()),
         "seconds": seconds,
@@ -99,6 +107,10 @@ def part_commands(args: argparse.Namespace) -> list[tuple[Path, list[str]]]:
         for flag, value in flags.items():
             command.extend((flag, str(value)))
         command.append("--exact-planning" if args.exact_planning else "--no-exact-planning")
+        if args.board_value:
+            command.extend(("--board-value", str(args.board_value)))
+        if args.random:
+            command.append("--random")
         commands.append((output, command))
     return commands
 
@@ -120,6 +132,8 @@ def run_parts(args: argparse.Namespace) -> None:
 def build_policy(
     args: argparse.Namespace, pool: EnvPool, network: PolicyValueNet, device: torch.device
 ) -> Policy:
+    if args.random:
+        return random_policy(network.layout.columns, args.first_seed)
     if args.top_k == 0:
         return greedy_policy(network, device)
     config = SearchConfig(
@@ -128,6 +142,7 @@ def build_policy(
         prior_weight=args.prior_weight,
         exact_planning=args.exact_planning,
         risk_aversion=args.risk_aversion,
+        board_value=load_board_value(args.board_value) if args.board_value else None,
     )
     return search_policy(pool, network, device, config)
 
@@ -146,6 +161,17 @@ def parse_arguments(arguments: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--exact-planning", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--risk-aversion", type=float, default=0.3)
     parser.add_argument("--prior-weight", type=float, default=DEFAULT_PRIOR_WEIGHT)
+    parser.add_argument(
+        "--board-value",
+        type=Path,
+        help="reference player: search with this hand-built value (heuristic_value.py) instead "
+        "of the network's",
+    )
+    parser.add_argument(
+        "--random",
+        action="store_true",
+        help="reference player: random columns; the network only names the board layout",
+    )
     parser.add_argument("--workers", type=int, default=22)
     parser.add_argument(
         "--halves", type=int, default=1, help="separate processes sharing the seeds"
