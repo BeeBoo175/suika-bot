@@ -277,3 +277,13 @@ def test_a_snapshot_from_before_teacher_models_existed_resumes_only_without_a_te
 
     with pytest.raises(StateMismatchError, match="teacher_models"):
         check_settings(older, {**current, "teacher_models": "a.pt"}, Path("run"))
+
+
+def test_a_checkpoint_creates_its_folder_on_a_fresh_machine(tmp_path):
+    from suika_learner.run_state import read_checkpoint, write_checkpoint
+
+    path = tmp_path / "models" / "model.pt.resume.pt"
+
+    write_checkpoint(path, {"epoch": 1})
+
+    assert read_checkpoint(path) == {"epoch": 1}

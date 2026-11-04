@@ -196,6 +196,7 @@ def load_snapshot(run_dir: Path) -> Snapshot | None:
 
 def write_checkpoint(path: Path, payload: dict[str, Any]) -> None:
     """Saves one checkpoint file atomically, so a stop mid-write leaves the old one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
     torch.save(payload, temporary)
     os.replace(temporary, path)

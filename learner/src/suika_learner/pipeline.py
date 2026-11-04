@@ -12,6 +12,7 @@ two-drop 8x4 search and risk aversion 0.3 (see the strength plan).
 `--recipe` builds one of the named comparison models (recipes.py) and ends with a fifth stage that
 evaluates it into `.cache/replay/<run>-<set>.jsonl`; recipes of one seed share the imitation and
 warm-up.
+A recipe needs the Rust physics extension, built once: bash ops/cloud/build_rust.sh
 Usage: cd learner; uv run suika-pipeline --recipe avg-r200-g4 --seed 0
        cd learner; uv run suika-pipeline --name rebuild-001
 """
@@ -24,6 +25,7 @@ import subprocess
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 
+from suika_learner.env_pool import rust_backend_built
 from suika_learner.file_lock import file_lock
 from suika_learner.gates import VERDICT_FILE
 from suika_learner.log import Log
@@ -194,6 +196,11 @@ def main() -> None:
         print(f"pause requested; rerun without --pause to resume ({pause_file})")
         return
     pause_file.unlink(missing_ok=True)
+    if args.recipe and not args.dry_run and not rust_backend_built():
+        # Found now rather than at the evaluation, after hours of training.
+        raise SystemExit(
+            "the evaluation needs the Rust physics extension: run bash ops/cloud/build_rust.sh"
+        )
     log = Log(RUNS_DIR / f"{args.name}-pipeline.log")
     if args.recipe:
         stages = recipe_stages(

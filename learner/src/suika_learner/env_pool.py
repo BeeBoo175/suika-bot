@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ import numpy as np
 from suika_learner.log import Log
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+RUST_DIR = REPO_ROOT / ".cache" / "rust"
 VITE_NODE = Path("node_modules/vite-node/vite-node.mjs")
 SERVER_SCRIPT = Path("packages/sim/scripts/env-server.ts")
 CLOSE_TIMEOUT_SECONDS = 10
@@ -173,12 +175,19 @@ def _answers(workers: list[_Worker]) -> list[dict]:
 
 
 def _load_rust_pool():
+    # Where ops/cloud/build_rust.sh puts the extension; last, so an installed one wins.
+    if str(RUST_DIR) not in sys.path:
+        sys.path.append(str(RUST_DIR))
     try:
         import suika_rust_env
 
         return suika_rust_env.RustPool
     except ImportError:
         return None
+
+
+def rust_backend_built() -> bool:
+    return _load_rust_pool() is not None
 
 
 def _rust_starts(starts: list[dict | None]) -> list[list[tuple[int, float, float]] | None]:
