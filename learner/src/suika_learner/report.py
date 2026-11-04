@@ -16,7 +16,6 @@ from pathlib import Path
 import numpy as np
 
 from suika_learner.env_pool import REPO_ROOT
-from suika_learner.gates import TESTS_FILE
 from suika_learner.log import Log
 from suika_learner.pipeline_stages import RESULTS_DIR, RUNS_DIR
 from suika_learner.recipes import (
@@ -29,10 +28,22 @@ from suika_learner.recipes import (
     Recipe,
 )
 from suika_learner.report_charts import dot_chart, line_chart
+from suika_learner.report_measurements import (
+    checks_section,
+    cost_section,
+    learning_section,
+    measurement_markdown,
+    quality_section,
+    reference_section,
+)
 from suika_learner.report_metrics import (
     COMPARED_METRICS,
+    PRIMARY_METRIC,
+    SIGNIFICANCE,
     barrier_share,
+    holm_adjusted,
     paired_difference,
+    performance_profile,
     probability_of_improvement,
     run_metrics,
     survival_curve,
@@ -53,7 +64,9 @@ SHARED_SETTINGS = (
     "workers",
     "halves",
 )
-SURVIVAL_POINTS = 100
+CURVE_POINTS = 100
+# Pairs that spend the same self-play drops differently, compared head to head.
+EQUAL_COMPUTE_PAIRS = (("avg-r400-g4", "avg-r200-g8"),)
 TABLE_METRICS = (
     "barrier share",
     "mean score",
@@ -145,65 +158,70 @@ def comparison(data: dict, reference: dict) -> dict:
     }
 
 
-def in_run_curve(runs: Path, recipe: Recipe) -> tuple[list[int], list[float]] | None:
-    """Barrier share of the in-run tests by round, averaged over the seeds that share a round."""
-    curves = []
-    for seed in SEEDS:
-        path = runs / f"{recipe.run_name(seed)}-distill" / TESTS_FILE
-        if not path.is_file():
-            return None
-        records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-        curves.append(
-            {record["round"]: barrier_share(np.array(record["scores"])) for record in records}
-        )
-    rounds = sorted(set.intersection(*(set(curve) for curve in curves)))
-    if not rounds:
-        return None
-    return rounds, [100.0 * float(np.mean([curve[at] for curve in curves])) for at in rounds]
-
-
-def build_charts(loaded: dict[str, dict], runs: Path, eval_set: str) -> dict[str, str]:
+def build_charts(loaded: dict[str, dict], eval_set: str) -> dict[str, str]:
     charts = {}
     groups = {
         "recipes": (REFERENCE_RECIPE, *MAIN_RECIPES),
         "ablations": (REFERENCE_RECIPE, *ABLATIONS),
     }
     for group, recipes in groups.items():
-        present = [recipe for recipe in recipes if recipe.name in loaded]
+        present = [recipe.name for recipe in recipes if recipe.name in loaded]
         # The reference alone compares nothing.
-        if all(recipe is REFERENCE_RECIPE for recipe in present):
+        if all(name == REFERENCE for name in present):
             continue
         rows = [
-            (recipe.name, [100.0 * barrier_share(row) for row in scores_of(loaded[recipe.name])])
-            for recipe in present
+            (name, [100.0 * barrier_share(row) for row in scores_of(loaded[name])])
+            for name in present
         ]
         charts[f"{group}-barrier.svg"] = dot_chart(
             f"Games past the barrier, {group} (%)",
             f"Each dot is one training seed on the {eval_set} games; the bar is their mean.",
             rows,
         )
+        highest = max(scores_of(loaded[name]).max() for name in present)
+        thresholds = np.linspace(0.0, highest, CURVE_POINTS)
+        profiles = [
+            (
+                name,
+                thresholds.tolist(),
+                (100.0 * performance_profile(scores_of(loaded[name]), thresholds)).tolist(),
+            )
+            for name in present
+        ]
+        charts[f"{group}-profile.svg"] = line_chart(
+            f"Games reaching each score, {group} (%)",
+            "All training seeds pooled; a higher line is better at that score.",
+            profiles,
+            "score",
+        )
         survival = []
-        for recipe in present:
-            games = [game for seed in loaded[recipe.name]["games"] for game in seed]
-            drops = np.linspace(0, max(game["drops"] for game in games), SURVIVAL_POINTS)
+        for name in present:
+            games = [game for seed in loaded[name]["games"] for game in seed]
+            drops = np.linspace(0, max(game["drops"] for game in games), CURVE_POINTS)
             share = 100.0 * survival_curve(games, drops)
-            survival.append((recipe.name, drops.tolist(), share.tolist()))
+            survival.append((name, drops.tolist(), share.tolist()))
         charts[f"{group}-survival.svg"] = line_chart(
             f"Games still alive, {group} (%)",
             "All training seeds pooled; games stopped by the cap count as alive up to it.",
             survival,
             "drops",
         )
-        curves = [(recipe.name, in_run_curve(runs, recipe)) for recipe in present]
-        drawn = [(name, curve[0], curve[1]) for name, curve in curves if curve is not None]
-        if drawn:
-            charts[f"{group}-learning.svg"] = line_chart(
-                f"In-run tests past the barrier, {group} (%)",
-                "Live weights on the in-run test games, mean of seeds: progress only, not results.",
-                drawn,
-                "distillation round",
-            )
     return charts
+
+
+def differences_from_reference(loaded: dict[str, dict]) -> dict[str, dict]:
+    """Every recipe against the reference, the primary measure corrected within each family."""
+    if REFERENCE not in loaded:
+        return {}
+    differences = {}
+    for family in (MAIN_RECIPES, ABLATIONS):
+        names = [recipe.name for recipe in family if recipe.name in loaded]
+        compared = {name: comparison(loaded[name], loaded[REFERENCE]) for name in names}
+        adjusted = holm_adjusted([compared[name][PRIMARY_METRIC]["p_value"] for name in names])
+        for name, p_value in zip(names, adjusted, strict=True):
+            compared[name]["corrected p"] = p_value
+        differences.update(compared)
+    return differences
 
 
 def _format(metric: str, value: float) -> str:
@@ -230,6 +248,12 @@ def markdown(report: dict) -> str:
         "",
         "Values are means over the training seeds.",
         "",
+        f"**Primary measure, declared in advance: {report['primary measure']}.** A model counts as "
+        f"better only when its difference stays below p = {SIGNIFICANCE:.2f} after Holm's "
+        "correction for the comparisons made in its family. The other measures describe the "
+        "models and decide nothing. With three training seeds the intervals understate the "
+        "spread between runs.",
+        "",
         "| Model | " + " | ".join(TABLE_METRICS) + " |",
         "|---|" + "---|" * len(TABLE_METRICS),
     ]
@@ -238,23 +262,31 @@ def markdown(report: dict) -> str:
         lines.append(f"| {name} | " + " | ".join(cells) + " |")
     for title, key in (
         (f"Difference from {REFERENCE}", "differences"),
+        ("Same self-play drops, head to head", "equal compute"),
         ("Difference from the full search", "search"),
     ):
         if not report[key]:
             continue
+        corrected = key == "differences"
+        columns = [*COMPARED_METRICS, "chance of outscoring"]
+        columns += ["corrected p of the primary measure"] if corrected else []
         lines += [
             "",
             f"## {title}",
             "",
             "95% bootstrap intervals over training seeds and test games.",
             "",
-            "| Model | " + " | ".join(COMPARED_METRICS) + " | chance of outscoring |",
-            "|---|" + "---|" * (len(COMPARED_METRICS) + 1),
+            "| Model | " + " | ".join(columns) + " |",
+            "|---|" + "---|" * len(columns),
         ]
         for name, change in report[key].items():
             cells = [_change(metric, change[metric]) for metric in COMPARED_METRICS]
-            chance = f"{100.0 * change['probability of improvement']:.1f}%"
-            lines.append(f"| {name} | " + " | ".join(cells) + f" | {chance} |")
+            cells.append(f"{100.0 * change['probability of improvement']:.1f}%")
+            if corrected:
+                verdict = "clear" if change["corrected p"] < SIGNIFICANCE else "not clear"
+                cells.append(f"{change['corrected p']:.3f} ({verdict})")
+            lines.append(f"| {name} | " + " | ".join(cells) + " |")
+    lines += measurement_markdown(report)
     if report["charts"]:
         lines += ["", "## Charts", ""]
         lines += [f"![{name}]({name})" for name in report["charts"]]
@@ -285,20 +317,31 @@ def build_report(results: Path, runs: Path, eval_set: str) -> tuple[dict, dict[s
             data = load_recipe(results, recipe, eval_set, variant)
             if data is not None:
                 search[f"{recipe.name}, {variant}"] = comparison(data, loaded[recipe.name])
-    differences = {}
-    if REFERENCE in loaded:
-        differences = {
-            name: comparison(data, loaded[REFERENCE])
-            for name, data in loaded.items()
-            if name != REFERENCE
-        }
-    charts = build_charts(loaded, runs, eval_set)
+    differences = differences_from_reference(loaded)
+    equal_compute = {
+        f"{first} against {second}": comparison(loaded[first], loaded[second])
+        for first, second in EQUAL_COMPUTE_PAIRS
+        if first in loaded and second in loaded
+    }
+    charts = build_charts(loaded, eval_set)
+    checks = checks_section(results)
+    finished = [recipe for recipe in recipes if recipe.name in loaded]
+    quality, quality_charts = quality_section(results, finished)
+    learning, learning_charts = learning_section(results, eval_set, finished)
+    charts.update(quality_charts | learning_charts)
     report = {
         "evaluation set": eval_set,
         "settings": settings,
         "recipes": {name: recipe_summary(data) for name, data in loaded.items()},
+        "primary measure": PRIMARY_METRIC,
         "differences": differences,
+        "equal compute": equal_compute,
         "search": search,
+        "references": reference_section(results, eval_set, settings, checks),
+        "quality": quality,
+        "cost": cost_section(runs, finished),
+        "learning": learning,
+        "checks": checks,
         "charts": list(charts),
         "left out": left_out,
     }

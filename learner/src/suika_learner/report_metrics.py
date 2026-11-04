@@ -33,6 +33,10 @@ def mean_score(scores: np.ndarray) -> float:
     return float(np.mean(scores))
 
 
+# Declared before the final run: models are ranked and decided on this measure alone; the others
+# describe them.
+PRIMARY_METRIC = "barrier share"
+SIGNIFICANCE = 1.0 - CONFIDENCE
 # The measures recipes are compared on, each over the scores of a set of games.
 COMPARED_METRICS = {
     "barrier share": barrier_share,
@@ -96,6 +100,8 @@ class Difference:
     value: float
     low: float
     high: float
+    # Two-sided bootstrap p-value of no difference, uncorrected.
+    p_value: float = 1.0
 
     @property
     def clear(self) -> bool:
@@ -129,7 +135,26 @@ def paired_difference(
     tail = (1.0 - CONFIDENCE) / 2.0
     low, high = np.quantile(samples, [tail, 1.0 - tail])
     point = np.mean([measure(a) - measure(b) for a, b in zip(ours, theirs, strict=True)])
-    return Difference(float(point), float(low), float(high))
+    # Counting the observed sample too keeps a finite number of resamples from claiming zero.
+    beyond = min((samples <= 0.0).sum(), (samples >= 0.0).sum())
+    p_value = min(1.0, 2.0 * (beyond + 1) / (resamples + 1))
+    return Difference(float(point), float(low), float(high), float(p_value))
+
+
+def holm_adjusted(p_values: list[float]) -> list[float]:
+    """p-values corrected for making several comparisons at once (Holm, 1979)."""
+    order = np.argsort(p_values, kind="stable")
+    adjusted = [0.0] * len(p_values)
+    largest = 0.0
+    for rank, index in enumerate(order):
+        largest = max(largest, min(1.0, (len(p_values) - rank) * p_values[index]))
+        adjusted[index] = float(largest)
+    return adjusted
+
+
+def performance_profile(scores: np.ndarray, thresholds: np.ndarray) -> np.ndarray:
+    """The share of games scoring at least each threshold."""
+    return (np.asarray(scores).reshape(1, -1) >= thresholds[:, None]).mean(axis=1)
 
 
 def probability_of_improvement(ours: np.ndarray, theirs: np.ndarray) -> float:

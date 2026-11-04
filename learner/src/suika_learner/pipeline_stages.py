@@ -330,21 +330,26 @@ def final_model(name: str) -> Path:
     return RUNS_DIR / f"{name}-distill" / BEST_FILE
 
 
-def evaluation_stage(
-    name: str, eval_set: str, variant: str | None, overrides: dict[str, str]
-) -> Stage:
-    """The held-out evaluation of the run's final network, `variant` removing a search part."""
-    suffix = f"-{variant}" if variant else ""
-    output = RESULTS_DIR / f"{name}-{eval_set}{suffix}.jsonl"
-    arguments = (
+def evaluation_arguments(model: Path, output: Path, eval_set: str) -> tuple[str, ...]:
+    """The arguments every held-out evaluation of the comparison shares."""
+    return (
         "--model",
-        str(final_model(name)),
+        str(model),
         "--output",
         str(output),
         "--first-seed",
         str(EVAL_FIRST_SEEDS[eval_set]),
         *EVALUATION_ARGUMENTS,
     )
+
+
+def evaluation_stage(
+    name: str, eval_set: str, variant: str | None, overrides: dict[str, str]
+) -> Stage:
+    """The held-out evaluation of the run's final network, `variant` removing a search part."""
+    suffix = f"-{variant}" if variant else ""
+    output = RESULTS_DIR / f"{name}-{eval_set}{suffix}.jsonl"
+    arguments = evaluation_arguments(final_model(name), output, eval_set)
     arguments = with_overrides(arguments, overrides)
     if variant:
         arguments = (*arguments, *SEARCH_VARIANTS[variant])

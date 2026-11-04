@@ -2,12 +2,10 @@
 
 A run is `<recipe>-s<seed>`. Recipes that share the imitation and warm-up settings share those
 stages, built once per seed as `up-s<seed>`; an ablation that changes them builds its own.
-Usage: cd learner; uv run python -m suika_learner.recipes ablations  (prints box queue lines)
 """
 
 from __future__ import annotations
 
-import argparse
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -73,7 +71,6 @@ ABLATIONS = (
 )
 REFERENCE_RECIPE = Recipe(REFERENCE, _averaged(200, 4))
 RECIPES = {recipe.name: recipe for recipe in (REFERENCE_RECIPE, *MAIN_RECIPES, *ABLATIONS)}
-QUEUE_STAGES = {"ablations": (REFERENCE_RECIPE, *ABLATIONS), "main": MAIN_RECIPES}
 
 # Play-time search with one ingredient removed, as extra flags of the evaluation.
 SEARCH_VARIANTS = {
@@ -100,23 +97,3 @@ SMOKE_SETTINGS = {
     "distill": {**_SMOKE_TRAINING, "--rounds": "2", "--save-every": "1"},
     "eval": {"--games": "4", "--workers": "2", "--max-drops": "30"},
 }
-
-
-def queue_lines(stage: str, python: str = "learner/.venv/bin/python") -> list[str]:
-    """One box queue line per recipe and seed of a comparison stage, seed by seed."""
-    return [
-        f"{python} -m suika_learner.pipeline --recipe {recipe.name} --seed {seed}"
-        for seed in SEEDS
-        for recipe in QUEUE_STAGES[stage]
-    ]
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("stage", choices=QUEUE_STAGES)
-    args = parser.parse_args()
-    print("\n".join(queue_lines(args.stage)))
-
-
-if __name__ == "__main__":
-    main()

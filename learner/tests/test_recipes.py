@@ -3,9 +3,10 @@ from pathlib import Path
 import pytest
 
 from suika_learner.file_lock import file_lock
+from suika_learner.measurements import queue_lines
 from suika_learner.pipeline import parse_arguments
 from suika_learner.pipeline_stages import recipe_stages
-from suika_learner.recipes import ABLATIONS, RECIPES, SEARCH_VARIANTS, queue_lines
+from suika_learner.recipes import ABLATIONS, RECIPES, SEARCH_VARIANTS
 
 
 def value_after(arguments: tuple[str, ...], flag: str) -> str:
