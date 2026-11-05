@@ -47,6 +47,10 @@ for line in "${running[@]:-}"; do
     say INFO "running (not a training job): $(cut -c1-90 <<< "$command")"
     continue
   fi
+  if [ -f "$RUNS/$name-distill/finished.txt" ]; then
+    say INFO "$name finished training and is now evaluating or measuring"
+    continue
+  fi
   log="$RUNS/$name-distill/log.txt"
   if [ ! -f "$log" ]; then
     say WARN "$name started but has no training log yet (setup or the first test may still be running)"
