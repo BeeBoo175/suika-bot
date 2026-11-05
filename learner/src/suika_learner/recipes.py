@@ -90,6 +90,7 @@ _SMOKE_TRAINING = {
     "--eval-every": "1",
     "--eval-seeds": "2",
     "--max-drops": "20",
+    "--workers": "2",
 }
 SMOKE_SETTINGS = {
     "imitation": {"--epochs": "1"},
