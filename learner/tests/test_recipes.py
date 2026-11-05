@@ -6,7 +6,7 @@ from suika_learner.file_lock import file_lock
 from suika_learner.measurements import queue_lines
 from suika_learner.pipeline import parse_arguments
 from suika_learner.pipeline_stages import recipe_stages
-from suika_learner.recipes import ABLATIONS, RECIPES, SEARCH_VARIANTS
+from suika_learner.recipes import ABLATIONS, EXTENSION_RECIPES, RECIPES, SEARCH_VARIANTS
 
 
 def value_after(arguments: tuple[str, ...], flag: str) -> str:
@@ -50,6 +50,21 @@ def test_the_recipes_differ_only_in_the_settings_their_names_say():
         assert value_after(distill[name], "--average-decay") == "0.9"
     assert value_after(distill["base-r200-g4"], "--average-decay") == "0.0"
     assert value_after(distill["base-r200-g4"], "--lr-final-fraction") == "1.0"
+
+
+def test_the_sixteen_game_recipes_extend_the_comparison_without_joining_it():
+    lines = queue_lines("extension")
+    reference = recipe_stages(RECIPES["avg-r200-g4"], 0)
+    shortest, longest = (recipe_stages(recipe, 0) for recipe in EXTENSION_RECIPES)
+
+    assert len(lines) == len(set(lines)) == 6
+    assert all("g16" in line for line in lines)
+    assert not any("g16" in line for line in queue_lines("final") + queue_lines("search"))
+    assert value_after(shortest[3].arguments, "--games") == "16"
+    assert value_after(shortest[3].arguments, "--rounds") == "200"
+    assert value_after(longest[3].arguments, "--rounds") == "400"
+    assert value_after(longest[3].arguments, "--average-decay") == "0.9"
+    assert shortest[2].output == reference[2].output
 
 
 @pytest.mark.parametrize(

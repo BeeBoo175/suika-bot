@@ -31,6 +31,8 @@ from suika_learner.pipeline_stages import (
 )
 from suika_learner.recipes import (
     ABLATIONS,
+    COMPARISON_RECIPES,
+    EXTENSION_RECIPES,
     MAIN_RECIPES,
     RECIPES,
     REFERENCE_RECIPE,
@@ -50,7 +52,11 @@ HEURISTIC_FILE = RESULTS_DIR.parent / "models" / "heuristic-value.json"
 SMOKE_BOARD_SET = ("--boards", "4", "--games", "2", "--workers", "2")
 SMOKE_QUALITY = ("--horizon", "5", "--workers", "2")
 PYTHON = "learner/.venv/bin/python"
-QUEUE_STAGES = {"ablations": (REFERENCE_RECIPE, *ABLATIONS), "main": MAIN_RECIPES}
+QUEUE_STAGES = {
+    "ablations": (REFERENCE_RECIPE, *ABLATIONS),
+    "main": MAIN_RECIPES,
+    "extension": EXTENSION_RECIPES,
+}
 
 
 def checkpoint_rounds(rounds: int) -> list[int]:
@@ -160,8 +166,9 @@ def _command(module: str, recipe: Recipe, seed: int, suffix: str = "") -> str:
 def queue_lines(step: str, recipe_names: list[str] | None = None) -> list[str]:
     """One box queue line per run of a step, seed by seed.
 
-    `ablations` and `main` train and evaluate each run, then measure its checkpoints and boards
-    (and, with the reference recipe, the reference players), so a stopped line resumes where it was.
+    `ablations`, `main` and `extension` train and evaluate each run, then measure its checkpoints
+    and boards (and, with the reference recipe, the reference players), so a stopped line resumes
+    where it was.
     `final` evaluates finished runs on the reserved games; `search` and the other measurement
     kinds measure finished runs. Those take every recipe unless `recipe_names` narrows them.
     """
@@ -170,7 +177,7 @@ def queue_lines(step: str, recipe_names: list[str] | None = None) -> list[str]:
     elif step == "references":
         recipes = (REFERENCE_RECIPE,)
     else:
-        recipes = tuple(RECIPES.values())
+        recipes = COMPARISON_RECIPES
     if recipe_names:
         recipes = tuple(RECIPES[name] for name in recipe_names)
     lines = []

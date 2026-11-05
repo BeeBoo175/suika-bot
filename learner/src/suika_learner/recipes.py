@@ -70,7 +70,14 @@ ABLATIONS = (
     _ablation("no-imitation", imitation={"--epochs": "0"}, warm={"--kl-weight": "0"}),
 )
 REFERENCE_RECIPE = Recipe(REFERENCE, _averaged(200, 4))
-RECIPES = {recipe.name: recipe for recipe in (REFERENCE_RECIPE, *MAIN_RECIPES, *ABLATIONS)}
+# Sixteen games per round, run after the five main recipes to ask whether more self-play data
+# still helps past eight games; kept out of the winner choice, so the main comparison stays fixed.
+EXTENSION_RECIPES = (
+    Recipe("avg-r200-g16", _averaged(200, 16)),
+    Recipe("avg-r400-g16", _averaged(400, 16)),
+)
+COMPARISON_RECIPES = (REFERENCE_RECIPE, *MAIN_RECIPES, *ABLATIONS)
+RECIPES = {recipe.name: recipe for recipe in (*COMPARISON_RECIPES, *EXTENSION_RECIPES)}
 
 # Play-time search with one ingredient removed, as extra flags of the evaluation.
 SEARCH_VARIANTS = {
