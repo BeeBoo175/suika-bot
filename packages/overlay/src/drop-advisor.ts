@@ -85,5 +85,7 @@ export interface DropAdvisor {
   status?(): AdvisorStatus;
   /** True once a model is loaded and ready; undefined for stateless advisors. */
   readonly modelLoaded?: boolean;
+  /** True when fetching or starting the model failed, so no advice will come. */
+  readonly modelFailed?: boolean;
   dispose(): void;
 }

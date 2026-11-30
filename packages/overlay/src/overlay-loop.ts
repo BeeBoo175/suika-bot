@@ -20,7 +20,7 @@ export interface OverlayParts {
   readonly now: () => number;
   readonly pageVisible: () => boolean;
   /** The model that advises drops; null when the overlay only shows the live game. */
-  readonly advisor: Pick<DropAdvisor, "advise" | "modelLoaded" | "drainEvents" | "status"> | null;
+  readonly advisor: Pick<DropAdvisor, "advise" | "modelLoaded" | "modelFailed" | "drainEvents" | "status"> | null;
   readonly session: GameSession;
   readonly autoplayer?: Autoplayer;
   readonly input?: GameInput;
@@ -166,7 +166,8 @@ export class OverlayLoop {
       ? {
           autoplay: (this.parts.autoplayer.isEnabled ? "on" : "off") as "on" | "off",
           autoRestart: (this.parts.autoplayer.autoRestart ? "on" : "off") as "on" | "off",
-          modelLoaded: this.parts.advisor?.modelLoaded ?? false,
+          modelLoaded: this.parts.advisor?.modelLoaded,
+          modelFailed: this.parts.advisor?.modelFailed,
         }
       : undefined;
     const model = buildPanelModel(phase, observation, this.parts.advisor !== null, advice, controls);

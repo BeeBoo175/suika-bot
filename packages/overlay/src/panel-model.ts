@@ -30,6 +30,9 @@ export interface PanelModel {
   readonly autoplay?: ToggleState;
   readonly autoRestart?: ToggleState;
   readonly modelLoaded?: boolean;
+  readonly modelFailed?: boolean;
+  /** True while the advisor's model is still on its way; the panel shows a throbber. */
+  readonly modelLoading?: boolean;
 }
 
 const PHASE_TEXT: Record<Exclude<OverlayPhase, "watching">, string> = {
@@ -39,6 +42,7 @@ const PHASE_TEXT: Record<Exclude<OverlayPhase, "watching">, string> = {
   "game-over": "Game over. Start a new game to continue.",
 };
 const NO_ADVISOR_TEXT = "Watching the game. No advisor is loaded.";
+const MODEL_FAILED_TEXT = "The model did not load. Reload the page and click the bookmark again.";
 const WAITING_FOR_ADVICE_TEXT = "Waiting for advice on this board.";
 
 const FALLING_VY_THRESHOLD = 0.05;
@@ -95,17 +99,29 @@ export function buildPanelModel(
   controls?: {
     readonly autoplay: ToggleState;
     readonly autoRestart: ToggleState;
-    readonly modelLoaded: boolean;
+    /** Undefined for advisors that need no model. */
+    readonly modelLoaded?: boolean;
+    readonly modelFailed?: boolean;
   },
 ): PanelModel {
   const lines = observation ? liveLines(observation) : [];
   if (observation && advice) {
     lines.push(adviceLine(advice));
   }
+  const modelFailed = hasAdvisor && controls?.modelFailed === true;
+  const modelLoading = hasAdvisor && !modelFailed && controls?.modelLoaded === false;
+  let status = statusText(phase, hasAdvisor, advice);
+  // The throbber or the failure message replaces the wait for advice, which cannot come yet.
+  if (phase === "watching" && modelFailed) {
+    status = MODEL_FAILED_TEXT;
+  } else if (phase === "watching" && modelLoading) {
+    status = null;
+  }
   return {
-    status: statusText(phase, hasAdvisor, advice),
+    status,
     lines,
     pileHeight: observation ? pileHeightShare(observation) : null,
     ...(controls ?? {}),
+    ...(modelLoading ? { modelLoading } : {}),
   };
 }

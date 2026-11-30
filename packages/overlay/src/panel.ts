@@ -4,6 +4,7 @@ import { PanelModel } from "./panel-model";
 
 const NOTICE_DURATION_MS = 12_000;
 const STATUS_COLOR = "#ffd65a";
+const THROBBER_TURN_MS = 800;
 /** The meter always shows a sliver, so an empty board still reads as a working meter. */
 const MIN_METER_PERCENT = 2;
 
@@ -71,8 +72,6 @@ function createMeter(document: Document): { track: HTMLDivElement; fill: HTMLDiv
 }
 
 export interface ControlPanelOptions {
-  /** When set, adds a button to load an exported `.onnx` model directly from disk in-browser. */
-  readonly onLoadModelFile?: (bytes: Uint8Array, fileName: string) => Promise<void>;
   readonly onToggleAutoplay?: () => void;
   readonly onToggleAutoRestart?: () => void;
 }
@@ -98,48 +97,27 @@ function createToggleButton(document: Document, onClick: () => void): HTMLButton
   return button;
 }
 
-function createModelButton(
-  document: Document,
-  onLoad: (bytes: Uint8Array, fileName: string) => Promise<void>,
-): HTMLElement {
-  const wrap = document.createElement("div");
-  applyStyle(wrap, { marginTop: "8px", display: "flex", alignItems: "center", gap: "6px" });
-  const input = document.createElement("input");
-  input.type = "file";
-  input.accept = ".onnx";
-  input.style.display = "none";
-  const button = document.createElement("button");
-  button.type = "button";
-  button.textContent = "Load model (.onnx)";
-  applyStyle(button, {
-    width: "100%",
-    padding: "4px 8px",
-    borderRadius: "6px",
-    border: "1px solid rgba(255,255,255,0.25)",
-    background: "rgba(38, 92, 66, 0.85)",
-    color: "#e9fff1",
-    font: "inherit",
-    cursor: "pointer",
+/** A spinning ring beside "Loading model", animated from script because the panel has no stylesheet. */
+function createThrobber(document: Document): HTMLDivElement {
+  const row = document.createElement("div");
+  applyStyle(row, { display: "none", alignItems: "center", gap: "8px", marginBottom: "4px", color: STATUS_COLOR });
+  const ring = document.createElement("div");
+  applyStyle(ring, {
+    width: "12px",
+    height: "12px",
+    boxSizing: "border-box",
+    border: "2px solid rgba(255,214,90,0.3)",
+    borderTopColor: STATUS_COLOR,
+    borderRadius: "50%",
   });
-  button.addEventListener("click", () => input.click());
-  input.addEventListener("change", () => {
-    const file = input.files?.[0];
-    if (!file) {
-      return;
-    }
-    button.textContent = "Loading model...";
-    void file
-      .arrayBuffer()
-      .then((buf) => onLoad(new Uint8Array(buf), file.name))
-      .then(() => {
-        button.textContent = `Loaded: ${file.name}`;
-      })
-      .catch(() => {
-        button.textContent = "Load failed — retry (.onnx)";
-      });
+  ring.animate?.([{ transform: "rotate(0deg)" }, { transform: "rotate(360deg)" }], {
+    duration: THROBBER_TURN_MS,
+    iterations: Infinity,
   });
-  wrap.append(button, input);
-  return wrap;
+  const label = document.createElement("span");
+  label.textContent = "Loading model";
+  row.append(ring, label);
+  return row;
 }
 
 /** DOM panel: status text, the live game's numbers, pile-height meter and autoplay controls. */
@@ -148,18 +126,15 @@ export function createControlPanel(document: Document, options: ControlPanelOpti
   const removeShield = shieldFromGame(document, panel);
   const text = document.createElement("div");
   const meter = createMeter(document);
-  panel.append(text, meter.track);
+  const throbber = createThrobber(document);
+  panel.append(throbber, text, meter.track);
   const autoButton = options.onToggleAutoplay ? createToggleButton(document, options.onToggleAutoplay) : null;
   const restartButton = options.onToggleAutoRestart ? createToggleButton(document, options.onToggleAutoRestart) : null;
-  const modelWrap = options.onLoadModelFile ? createModelButton(document, options.onLoadModelFile) : null;
   if (autoButton) {
     panel.append(autoButton);
   }
   if (restartButton) {
     panel.append(restartButton);
-  }
-  if (modelWrap) {
-    panel.append(modelWrap);
   }
   document.body.appendChild(panel);
 
@@ -191,9 +166,7 @@ export function createControlPanel(document: Document, options: ControlPanelOpti
         restartButton.textContent = on ? "Auto-restart: ON" : "Auto-restart: OFF";
         applyStyle(restartButton, { background: on ? "#e0a030" : "#4a5a52" });
       }
-      if (modelWrap) {
-        modelWrap.style.display = model.modelLoaded ? "none" : "flex";
-      }
+      throbber.style.display = model.modelLoading ? "flex" : "none";
     },
     destroy: () => {
       removeShield();

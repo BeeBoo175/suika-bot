@@ -39,7 +39,7 @@ npm install
 npm run build
 ```
 
-The build writes the bookmarklet and its setup page to `packages/bundle/dist`. Open `index.html` there and drag the Suika Bot button onto your bookmarks bar. Then open a game on suika.world and click the bookmark. Without a model it shows the live game and the board numbers, and a model gives it advice and autoplay.
+The build writes the bookmarklet and its setup page to `packages/bundle/dist`. Open `index.html` there and drag the Suika Bot button onto your bookmarks bar. Then open a game on suika.world and click the bookmark. This standalone build has no model, so it shows the live game and the board numbers. The bookmark from the site, or the development one below, loads a model that adds advice and autoplay.
 
 `npm run dev` serves a development bookmark that reloads on every save, and `npm run check` runs the type checks, lint, formatting and every test.
 

@@ -59,7 +59,7 @@ export interface OnnxAdvisorOptions {
   /** Share of the worst next-fruit answer mixed into each move's value (0 = plain expectation). */
   readonly riskAversion?: number;
   readonly columns?: number;
-  /** Optional URL to auto-fetch a .onnx model file (used in dev mode). */
+  /** Optional URL the .onnx model file is fetched from at startup. */
   readonly modelUrl?: string;
   /** Optional base URL for onnxruntime-web .wasm assets; defaults to jsDelivr CDN. */
   readonly wasmPaths?: string;
@@ -691,6 +691,7 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
 
   let session: OnnxInferenceSession | null = null;
   let disposed = false;
+  let modelFailed = false;
   let lastSeenKey = "";
   let stableTicks = 0;
   let requestedKey = "";
@@ -711,6 +712,7 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
     }
     session?.dispose();
     session = nextSession;
+    modelFailed = false;
     requestedKey = "";
     latestAdvice = null;
   }
@@ -720,6 +722,7 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
       .fetch(options.modelUrl)
       .then((response) => {
         if (!response.ok) {
+          modelFailed = true;
           guard.report("model-load-error", `model request failed with HTTP ${response.status}`);
           return null;
         }
@@ -731,7 +734,10 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
         }
         return undefined;
       })
-      .catch((error: unknown) => guard.reportError("model-load-error", error));
+      .catch((error: unknown) => {
+        modelFailed = true;
+        guard.reportError("model-load-error", error);
+      });
   }
 
   function evaluateAsync(key: string, observation: GameObservation): void {
@@ -783,6 +789,9 @@ export function createOnnxDropAdvisor(options: OnnxAdvisorOptions = {}): OnnxDro
   return {
     get modelLoaded() {
       return session !== null;
+    },
+    get modelFailed() {
+      return modelFailed;
     },
     loadModelBytes,
     advise(observation: GameObservation): DropAdvice | null {

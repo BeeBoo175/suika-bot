@@ -146,4 +146,18 @@ describe("panel model", () => {
     expect(advised.status).toBeNull();
     expect(advised.lines[advised.lines.length - 1]).toBe("Advice     drop at 50% across");
   });
+
+  it("shows the model as loading until it is ready, and says so when it fails", () => {
+    const controls = { autoplay: "off", autoRestart: "off", modelLoaded: false } as const;
+    const loading = buildPanelModel("watching", observation(), true, null, controls);
+    expect(loading.modelLoading).toBe(true);
+    expect(loading.status).toBeNull();
+
+    const failed = buildPanelModel("watching", observation(), true, null, { ...controls, modelFailed: true });
+    expect(failed.modelLoading).toBeUndefined();
+    expect(failed.status).toContain("did not load");
+
+    const withoutModel = buildPanelModel("watching", observation(), false, null, controls);
+    expect(withoutModel.modelLoading).toBeUndefined();
+  });
 });
